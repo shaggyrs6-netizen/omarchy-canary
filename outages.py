@@ -487,16 +487,16 @@ def parse(source, data, kind=None):
     if kind in ("summary", "custom-statuspage"):
         doc = json.loads(data)
         rows = doc["incidents"]
+        maintenance = {"scheduled", "in_progress", "verifying", "completed"}
         if kind == "custom-statuspage":
             if not isinstance(doc["page"]["id"], str) or not doc["page"]["id"] or not isinstance(rows, list):
                 raise ValueError("Missing Statuspage metadata")
             phases = {"investigating", "identified", "monitoring", "resolved", "postmortem"}
-            maintenance = {"scheduled", "in_progress", "verifying", "completed"}
             for row in rows:
                 if (row["status"] not in phases | maintenance
                         or not isinstance(row["id"], str) or not isinstance(row["name"], str)):
                     raise ValueError("Unsupported Statuspage incident")
-            rows = [row for row in rows if row["status"] in phases and row["impact"] != "maintenance"]
+        rows = [row for row in rows if row["status"] not in maintenance and row["impact"] != "maintenance"]
         return [incident(row["id"], row["name"],
                          "resolved" if row["status"] in ("resolved", "postmortem") else "active",
                          {"minor": 1, "major": 2, "critical": 3}.get(row["impact"], 0),
@@ -546,6 +546,8 @@ def parse(source, data, kind=None):
     return rows
 
 CHECK_DEADLINE = 18
+REOPEN_RETRY_INTERVAL = 60
+MISSING_INCIDENT_GRACE = 24 * 60 * 60
 PROBES = {
     "connection-google": ("https://connectivitycheck.gstatic.com/generate_204", b""),
     "connection-cloudflare": ("https://www.cloudflare.com/cdn-cgi/trace", b"fl="),
@@ -617,13 +619,15 @@ def merge(previous, incoming, now):
         for row in previous.get("events", [])
     }
     changes = []
+    reported_ids = set()
     for row in incoming:
+        reported_ids.add(row["id"])
         old = known.get(row["id"])
         state = row["state"]
         if previous.get("checked") and not previous.get("baselinePending"):
             if state in ("active", "notice") and old is None:
                 changes.append((state, row))
-            elif state == "active" and old and old["state"] != "active":
+            elif state == "active" and old and old["state"] not in ("active", "unlisted"):
                 changes.append(("active", row))
             elif state == "active" and old and (row["severity"] > old["severity"]
                                                 or set(row["scope"]) - set(old["scope"])):
@@ -639,29 +643,44 @@ def merge(previous, incoming, now):
                     if field in old:
                         event.setdefault(field, old[field])
         known[row["id"]] = event
+    for key, event in known.items():
+        if key in reported_ids or event["state"] != "active":
+            continue
+        missing_since = event.setdefault("missingSince", now)
+        # A later successful omission confirms this was more than a single missing response.
+        if now - missing_since >= MISSING_INCIDENT_GRACE:
+            event.update(state="unlisted", unlistedAt=now)
     events = list(known.values())
     active = [row for row in events if row["state"] == "active"]
     history = [row for row in events if row["state"] != "active"]
     return {"events": active[:350] + history[-600:], "checked": now, "failures": 0}, changes
 
-def refresh(state, force, commit=None, selected_only=False):
+def refresh(state, force, commit=None, selected_only=False, reopen=False):
     now = time.time()
-    last_attempt = state.get("attempt", 0)
-    if not selected_only and not force:
-        last_attempt = state.get("fullAttempt", last_attempt)
-    if now - last_attempt < (5 if force else 270):
-        return []
     sources = state.get("sources", {})
     catalog = source_catalog(state)
     selected = favourite_ids(state) | set(state.get("alerts", []))
     country = state.get("country", "US")
-    due = [key for key in catalog if (key in selected or (key in SOURCES and not selected_only
-                                                        and SOURCE_COUNTRIES.get(key, country) == country))
-           and (force or now >= sources.get(key, {}).get("retry", 0))]
+    eligible = [key for key in catalog if key in selected or (
+        key in SOURCES and not selected_only and SOURCE_COUNTRIES.get(key, country) == country)]
+    # Retry a complete failure on an explicit open. An individual failing feed keeps its backoff.
+    retry_batch = reopen and eligible and (state.get("allFeedsFailed")
+                                          or all(sources.get(key, {}).get("failures") for key in eligible))
+    last_attempt = state.get("attempt", 0)
+    interval = 5 if force else 270
+    if retry_batch:
+        interval = REOPEN_RETRY_INTERVAL
+    elif not selected_only and not force:
+        last_attempt = state.get("fullAttempt", last_attempt)
+    if now - last_attempt < interval:
+        return []
+    due = [key for key in eligible if force or retry_batch or now >= sources.get(key, {}).get("retry", 0)]
     tasks = {key: (read_source, key) if key in SOURCES else (read_custom_feed, catalog[key][2])
              for key in due}
     pending_probes = set(PROBES) if state.get("probe") else set()
     tasks.update({key: (probe, PROBES[key]) for key in pending_probes})
+    if not tasks:
+        return []
     pending_feeds = set(due)
     completed = {}
     reachable = False
@@ -682,6 +701,8 @@ def refresh(state, force, commit=None, selected_only=False):
         current["attempt"] = now
         if not selected_only:
             current["fullAttempt"] = now
+        if due:
+            current["allFeedsFailed"] = not any(result is not None for result in completed.values())
         current_catalog = source_catalog(current)
         current_sources = current.setdefault("sources", {})
         for key in due:
@@ -764,11 +785,13 @@ def view(state):
             status = "No active incident reported"
         fresh_active = [e for e in active if e.get("confirmed", checked) == checked]
         stale_active = [e for e in active if e not in fresh_active]
+        unlisted = [e for e in events if e["state"] == "unlisted"
+                    and 0 <= now - e.get("unlistedAt", 0) < MISSING_INCIDENT_GRACE]
         if stale_active and not fresh_active and not data.get("failures") and now - checked <= 900:
             status = "Last known incident · awaiting confirmation"
         elif fresh_active and stale_active and not data.get("failures") and now - checked <= 900:
             status = f"{len(fresh_active)} currently reported · {len(stale_active)} awaiting confirmation"
-        details = fresh_active + stale_active or latest_notices[:1]
+        details = fresh_active + stale_active + unlisted[-1:] or latest_notices[:1]
         rows.append(dict(id=key, name=name, url=url, status=status, checked=checked,
                          active=bool(fresh_active), cachedActive=bool(active), missingActive=bool(stale_active), alert=key in state.get("alerts", []),
                          healthKnown=bool(checked and not data.get("failures") and (not stale_active or fresh_active)
@@ -777,7 +800,8 @@ def view(state):
                          category="Custom services" if key in custom else CATEGORY_BY_ID.get(key, "Apps & cloud"),
                          custom=key in custom, favourite=key in favourites,
                          inDirectory=SOURCE_COUNTRIES.get(key, country) == country,
-                         details=[dict(title=e["title"] + (" · " + ", ".join(e["scope"]) if e["scope"] else ""),
+                         details=[dict(title=e["title"] + (" · " + ", ".join(e["scope"]) if e["scope"] else "")
+                                            + (" · No longer listed by provider" if e["state"] == "unlisted" else ""),
                                        confirmed=e.get("confirmed", checked), active=e["state"] == "active",
                                        current=e in fresh_active)
                                   for e in details[:4]]))
@@ -804,7 +828,7 @@ def view(state):
                 showAll=state.get("showAll", False),
                 probe=state.get("probe", False), connection=state.get("connection", "unchecked"),
                 quiet=state.get("quiet", False), snooze=state.get("snooze", 0) > now,
-                attempt=state.get("attempt", 0))
+                attempt=state.get("attempt", 0), allFeedsFailed=state.get("allFeedsFailed", False))
 
 def save(state):
     state["revision"] = state.get("revision", 0) + 1
@@ -885,7 +909,8 @@ def run_refresh(command):
         if command == "poll" and not state.get("background"):
             return state
         alerts = refresh(state, command == "refresh", commit_refresh,
-                         selected_only=command == "poll" and not state.get("showAll"))
+                         selected_only=command == "poll" and not state.get("showAll"),
+                         reopen=command == "open")
 
     state = read_state()
     muted = state.get("snooze", 0) > time.time() or (
@@ -928,7 +953,7 @@ def run_command(args):
                 {"custom feed": (read_custom_feed, endpoint)}, 7)), None)
 
     STATE.mkdir(parents=True, mode=0o700, exist_ok=True)
-    if command in ("refresh", "visit", "poll"):
+    if command in ("refresh", "open", "visit", "poll"):
         print(json.dumps(view(run_refresh(command))))
         return
     if command == "status":

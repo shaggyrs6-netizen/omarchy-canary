@@ -4,13 +4,15 @@
 
 Click the canary icon to open the panel. The first open checks the free official feeds available for your country. Use **Check now** to refresh the feeds and run the local connection check if enabled. Select **Enable alerts** beside a feed to opt in. The first successful check of each feed establishes a quiet baseline.
 
-**Affected now** appears at the top of the main panel when a favourite or alert-enabled service has a current incident. It shows the provider’s incident title, affected components when reported, and the time of the last successful check. The rest of the panel starts with favourites. Enable **Show all services on main panel** to include the country directory.
+**Affected now** appears at the top of the main panel when a favourite or alert-enabled service has a current incident. It shows the provider’s incident title, affected components when reported, and the time of the last successful check. The rest of the panel shows favourites first and always includes alert-enabled services, even after changing country. Enable **Show all services on main panel** to include the country directory.
 
 Expand **Resolved recently · 24h** to see up to 12 recoveries from favourites and alert-enabled services. Canary shows the provider’s resolution time when it is available. Otherwise it shows when Canary first observed a known incident recover.
 
 **Settings** has background checks, a local reachability check, quiet hours from 10 pm to 8 am, and a one-hour pause. Background checks and reachability start off. Background mode runs within the bar, checks every five minutes, and backs off on source errors. The local check tries HTTPS endpoints run by Google and Cloudflare and shows whether this PC can reach the internet.
 
-With **Show all services on main panel** off, background checks focus on favourites and alert-enabled feeds. Opening the panel or using **Check now** can refresh the full built-in directory. You can star services and change alert choices while a feed check is running.
+With **Show all services on main panel** off, background checks focus on favourites and alert-enabled feeds. Opening the panel or using **Check now** can refresh the full built-in directory. You can star services and change alert choices while a feed check is running. If alerts are enabled and background checks are off, the panel offers **Turn on background checks** so alerts can run while the panel is closed.
+
+If every feed in a check fails, the panel says so. Reopening the panel can retry a failed batch after one minute, even if its feeds are still waiting to retry.
 
 Desktop alerts include the incident title and affected components when reported. Use **Open status page** on an Omarchy notification to visit the provider. Choose **Send test alert** in Settings to try a sample, even with no alert subscriptions or while Canary alerts are paused.
 
@@ -26,7 +28,7 @@ If your provider is missing, choose **Add my own service**, enter a name, and pa
 
 To delete a custom service, choose **Remove** on its row and confirm. This also clears its Canary alert choice and saved incident history. Use the star to unpin a service and keep it in the directory.
 
-Most alert choices are whole provider feeds. Grok Bot is filtered to its labelled notices. AWS and Azure report public notices, and their rows do not assert service health or recovery. The other sources require an explicit resolution for a recovery notification. A missing incident stays in the last known state. Feed failures retain cached incidents, and the panel marks older data as unknown. The panel shows when each cached incident was last seen. A purple canary means current status is unavailable. A purple dot beside an amber or red canary means cached incidents also need confirmation. Only feeds selected for alerts affect the bar indicator. Hover over the bird to see the names of services with current incidents.
+Most alert choices are whole provider feeds. Grok Bot is filtered to its labelled notices. AWS and Azure report public notices, and their rows do not assert service health or recovery. Statuspage maintenance entries are excluded from incident alerts. A recovery notification requires an explicit resolution. A missing incident stays in the last known state until a successful check still omits it at least 24 hours after the first successful check that omitted it. The panel then labels it **No longer listed by provider** without sending a recovery alert. Feed failures retain cached incidents, and the panel marks older data as unknown. A purple canary means current status is unavailable. A purple dot beside an amber or red canary means cached incidents also need confirmation. Only feeds selected for alerts affect the bar indicator. Hover over the bird to see services with current incidents or unavailable status.
 
 Local data lives in `$XDG_STATE_HOME/omarchy-service-outages` or `~/.local/state/omarchy-service-outages`. The only desktop dependencies beyond Omarchy are Python 3 and `notify-send`.
 

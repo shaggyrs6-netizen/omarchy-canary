@@ -58,6 +58,89 @@ class OutageTests(unittest.TestCase):
         _, changes = outages.merge(state, [resolved], 7)
         self.assertEqual(changes, [])
 
+    def test_statuspage_skips_maintenance_in_builtin_and_custom_feeds(self):
+        maintenance = [
+            {"id": status, "name": status, "status": status, "impact": "maintenance"}
+            for status in ("scheduled", "in_progress", "verifying", "completed", "resolved")
+        ]
+        maintenance.append({"id": "scheduled-other", "name": "Planned work",
+                            "status": "scheduled", "impact": "none"})
+        issue = {"id": "real", "name": "Service problem", "status": "investigating", "impact": "major"}
+        payload = json.dumps({"page": {"id": "test"}, "incidents": maintenance + [issue]})
+        for kind in ("summary", "custom-statuspage"):
+            with self.subTest(kind=kind):
+                self.assertEqual(outages.parse(None, payload, kind), [
+                    outages.incident("real", "Service problem", "active", 2),
+                ])
+
+    def test_missing_incident_ages_out_on_success_without_a_recovery_alert(self):
+        incident = outages.incident("old", "Disappeared incident", "active", 1)
+        cache, _ = outages.merge({}, [incident], 100)
+        missing_at = 400
+        expires = missing_at + outages.MISSING_INCIDENT_GRACE
+        cache, _ = outages.merge(cache, [], missing_at)
+        cache, _ = outages.merge(cache, [], expires - 1)
+        cache, _ = outages.merge(cache, None, expires)
+        self.assertEqual(cache["events"][0]["state"], "active")
+        self.assertEqual(cache["events"][0]["missingSince"], missing_at)
+        cache, changes = outages.merge(cache, [], expires + 1)
+        self.assertEqual(changes, [])
+        with patch.object(outages.time, "time", return_value=expires + 1):
+            model = outages.view({"alerts": ["github"], "sources": {"github": cache}})
+        github = next(row for row in model["rows"] if row["id"] == "github")
+        self.assertTrue(github["healthKnown"])
+        self.assertFalse(github["cachedActive"])
+        self.assertFalse(github["missingActive"])
+        self.assertEqual(github["details"][0]["title"], "Disappeared incident · No longer listed by provider")
+        self.assertEqual(model["recoveries"], [])
+
+        reappeared, changes = outages.merge(cache, [incident], expires + 2)
+        self.assertEqual(changes, [])
+        self.assertNotIn("missingSince", reappeared["events"][0])
+        self.assertEqual(reappeared["events"][0]["state"], "active")
+        _, changes = outages.merge(reappeared, [dict(incident, state="resolved")], expires + 3)
+        self.assertEqual([change for change, _ in changes], ["resolved"])
+
+    def test_reopen_retries_a_failed_batch_with_its_own_rate_limit(self):
+        catalog = {key: outages.SOURCES[key] for key in ("github", "slack")}
+        state = {"attempt": 1000, "fullAttempt": 1000, "sources": {
+            key: {"checked": 900, "events": [], "failures": 3, "retry": 2200}
+            for key in catalog
+        }}
+        with patch.object(outages, "SOURCES", catalog), patch.object(outages, "read_source", return_value=None) as read:
+            with patch.object(outages.time, "time", return_value=1030):
+                outages.refresh(state, False, reopen=True)
+                read.assert_not_called()
+            with patch.object(outages.time, "time", return_value=1400):
+                outages.refresh(state, False)
+                read.assert_not_called()
+                outages.refresh(state, False, reopen=True)
+            self.assertEqual({call.args[0] for call in read.call_args_list}, set(catalog))
+            self.assertTrue(outages.view(state)["allFeedsFailed"])
+            read.reset_mock()
+            with patch.object(outages.time, "time", return_value=1420):
+                outages.refresh(state, False, reopen=True)
+                read.assert_not_called()
+            read.return_value = []
+            with patch.object(outages.time, "time", return_value=1460):
+                outages.refresh(state, False, reopen=True)
+            self.assertEqual(read.call_count, 2)
+            self.assertFalse(outages.view(state)["allFeedsFailed"])
+            self.assertTrue(all(not entry["failures"] for entry in state["sources"].values()))
+
+    def test_reopen_respects_an_individual_feed_backoff(self):
+        catalog = {key: outages.SOURCES[key] for key in ("github", "slack")}
+        state = {"attempt": 1000, "fullAttempt": 1000, "sources": {
+            "github": {"checked": 900, "events": [], "failures": 3, "retry": 2200},
+            "slack": {"checked": 1000, "events": [], "failures": 0},
+        }}
+        with patch.object(outages.time, "time", return_value=1400), \
+                patch.object(outages, "SOURCES", catalog), patch.object(outages, "read_source", return_value=[]) as read:
+            outages.refresh(state, False, reopen=True)
+        read.assert_called_once_with("slack")
+        self.assertFalse(state["allFeedsFailed"])
+        self.assertEqual(state["sources"]["github"]["retry"], 2200)
+
     def test_bad_feed_and_deadline_keep_good_results_and_old_incidents(self):
         incident = outages.incident("abc", "Old issue", "active")
         old_cache, _ = outages.merge({}, [incident], 1)

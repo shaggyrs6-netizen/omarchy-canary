@@ -23,7 +23,7 @@ Panel {
     property string addedServiceId: ""
     property string removingServiceId: ""
     property bool recoveriesExpanded: false
-    property bool visitPending: false
+    property bool openPending: false
     readonly property var recentRecoveries: (dataModel.recoveries || []).filter(
         entry => nowSeconds - entry.at < 86400)
     property string removalReturnPage: "favourites"
@@ -40,6 +40,7 @@ Panel {
     readonly property var affectedServices: dataModel.rows.filter(row =>
         (row.alert || row.favourite) && row.active && hasCurrentStatus(row, nowSeconds))
     readonly property var affectedServiceIds: affectedServices.map(row => row.id)
+    readonly property bool backgroundNeeded: !dataModel.background && dataModel.rows.some(row => row.alert)
     readonly property var matchingCountries: {
         if (!showCountryResults) return []
         const countries = dataModel.countries || {}
@@ -54,7 +55,7 @@ Panel {
     }
     readonly property var visibleServices: {
         if (settings || pickingCountry || addingCustom || confirmingRemoval) return []
-        if (!directory) return dataModel.rows.filter(row => (row.favourite || (dataModel.showAll && row.inDirectory))
+        if (!directory) return dataModel.rows.filter(row => (row.favourite || row.alert || (dataModel.showAll && row.inDirectory))
             && !affectedServiceIds.includes(row.id))
         const term = searchText(query.trim())
         return dataModel.rows.filter(row => row.inDirectory
@@ -98,7 +99,7 @@ Panel {
         const selected = rows.filter(row => row.alert)
         const known = selected.filter(row => hasCurrentStatus(row, now))
         const affected = known.filter(row => row.active)
-        const unknown = selected.length - known.length
+        const unknown = selected.filter(row => !known.includes(row))
         const stale = selected.filter(row => row.missingActive || row.cachedActive && !known.includes(row)).length
         let level = "neutral"
         let detail = "No services selected for alerts"
@@ -106,10 +107,10 @@ Panel {
             if (affected.length) {
                 level = affected.length === 1 ? "amber" : "red"
                 detail = affected.length === 1 ? "1 selected service affected" : affected.length + " selected services affected"
-                if (unknown) detail += " · " + unknown + " without current status"
-            } else if (stale || unknown) {
+                if (unknown.length) detail += " · " + unknown.length + " without current status"
+            } else if (stale || unknown.length) {
                 level = "unknown"
-                const count = unknown || stale
+                const count = unknown.length || stale
                 detail = "Status unavailable for " + count + (count === 1 ? " selected service" : " selected services")
             } else {
                 level = "green"
@@ -117,11 +118,16 @@ Panel {
             }
         }
         if (stale) detail += " · " + stale + (stale === 1 ? " cached incident feed" : " cached incident feeds")
-        const nameLimit = 6
-        for (const row of affected.slice(0, nameLimit))
+        const affectedLimit = unknown.length ? 5 : 6
+        const unknownLimit = 6 - Math.min(affected.length, affectedLimit)
+        for (const row of affected.slice(0, affectedLimit))
             detail += "\n" + row.name
-        if (affected.length > nameLimit)
-            detail += "\n+" + (affected.length - nameLimit) + " more · open Canary for details"
+        if (affected.length > affectedLimit)
+            detail += "\n+" + (affected.length - affectedLimit) + " more affected · open Canary for details"
+        for (const row of unknown.slice(0, unknownLimit))
+            detail += "\nUnavailable: " + row.name
+        if (unknown.length > unknownLimit)
+            detail += "\n+" + (unknown.length - unknownLimit) + " more unavailable · open Canary for details"
         return {level: level, detail: detail, stale: stale > 0}
     }
 
@@ -147,7 +153,7 @@ Panel {
         errorMessage = ""
         testAlertSent = false
         controller.show()
-        run(["visit"])
+        run(["open"])
     }
     function close() { controller.hide() }
     function searchText(value) {
@@ -169,10 +175,10 @@ Panel {
         errorMessage = ""
     }
     function run(args) {
-        const checking = ["refresh", "visit", "poll"].includes(args[0])
+        const checking = ["refresh", "open", "visit", "poll"].includes(args[0])
         const process = checking ? refreshWorker : worker
         if (process.running) {
-            if (args[0] === "visit") visitPending = true
+            if (args[0] === "open") openPending = true
             return
         }
         errorMessage = ""
@@ -237,9 +243,9 @@ Panel {
         stderr: StdioCollector { id: diagnostics; waitForEnd: true }
         onExited: function(code) {
             const operation = process.command[2]
-            if (process === refreshWorker && root.visitPending) {
-                root.visitPending = false
-                if (root.opened) Qt.callLater(() => root.run(["visit"]))
+            if (process === refreshWorker && root.openPending) {
+                root.openPending = false
+                if (root.opened) Qt.callLater(() => root.run(["open"]))
             }
             if (diagnostics.text.trim()) console.warn(diagnostics.text.trim())
             try {
@@ -350,7 +356,9 @@ Panel {
                 Copy {
                     Layout.fillWidth: true
                         visible: !!root.errorMessage || (!root.addingCustom && !root.pickingCountry && !root.confirmingRemoval)
-                    text: root.errorMessage || (root.dataModel.attempt
+                    text: root.errorMessage || (root.dataModel.allFeedsFailed
+                        ? "Couldn’t reach any status feeds in the last check."
+                        : root.dataModel.attempt
                         ? "Last refresh attempt " + root.timeOfDay(root.dataModel.attempt)
                         : "Awaiting first check")
                     font.pixelSize: Style.font.caption
@@ -437,6 +445,21 @@ Panel {
                     ColumnLayout {
                         width: parent.width
                         spacing: Style.space(8)
+                        RowLayout {
+                            Layout.fillWidth: true
+                            visible: root.backgroundNeeded && (root.page === "favourites" || root.directory)
+                            Copy {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: "Alerts need background checks when the panel is closed."
+                                font.pixelSize: Style.font.caption
+                            }
+                            Action {
+                                text: "Turn on background checks"
+                                enabled: !worker.running
+                                onClicked: root.run(["background", "true"])
+                            }
+                        }
                         ColumnLayout {
                             Layout.fillWidth: true
                             visible: root.settings
