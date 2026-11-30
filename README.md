@@ -8,7 +8,7 @@ Click the canary icon to open the panel. The first open checks the free official
 
 Expand **Resolved recently · 24h** to see up to 12 recoveries from favourites and alert-enabled services. Canary shows the provider’s resolution time when it is available. Otherwise it shows when Canary first observed a known incident recover.
 
-**Settings** has background checks, a local reachability check, quiet hours from 10 pm to 8 am, and a one-hour pause. Background checks and reachability start off. Background mode runs within the bar, checks every five minutes, and backs off on source errors. The local check tries HTTPS endpoints run by Google and Cloudflare and shows whether this PC can reach the internet.
+**Settings** has background checks, a local reachability check, quiet hours from 10 pm to 8 am, and a one-hour pause. The main panel shows when alerts are paused or quiet hours are active. Background checks and reachability start off. Background mode runs within the bar, checks every five minutes, and backs off on source errors. The local check tries HTTPS endpoints run by Google and Cloudflare and shows whether this PC can reach the internet.
 
 With **Show all services on main panel** off, background checks focus on favourites and alert-enabled feeds. Opening the panel or using **Check now** can refresh the full built-in directory. You can star services and change alert choices while a feed check is running. If alerts are enabled and background checks are off, the panel offers **Turn on background checks** so alerts can run while the panel is closed.
 
@@ -18,7 +18,7 @@ Desktop alerts include the incident title and affected components when reported.
 
 ## Find and add services
 
-Open **Add a service**, then select the country button and search by country name or code. Canary includes local providers in 23 countries: Australia, Brazil, Canada, France, Germany, India, Indonesia, Ireland, Italy, Japan, Mexico, the Netherlands, New Zealand, the Philippines, Poland, South Africa, South Korea, Spain, Sweden, Switzerland, Türkiye, the UK and the US. Global feeds and custom favourites are available for every country. Canary stores your selection on this device. Some providers link to their own alert setup. Consumer reports open in your browser.
+Open **Add a service**, then select the country button. The picker opens with countries that have local providers. Search by name or code across all countries, or select **Browse all countries**. Canary includes local providers in 23 countries: Australia, Brazil, Canada, France, Germany, India, Indonesia, Ireland, Italy, Japan, Mexico, the Netherlands, New Zealand, the Philippines, Poland, South Africa, South Korea, Spain, Sweden, Switzerland, Türkiye, the UK and the US. Global feeds and custom favourites are available for every country. Canary stores your selection on this device. Some providers link to their own alert setup. Consumer reports open in your browser.
 
 Search recognises aliases such as **Charter** for Spectrum and **Comcast** for Xfinity. Directory labels help you tell **Canary alerts**, **Provider outage checker** and other link types apart.
 
@@ -28,7 +28,7 @@ If your provider is missing, choose **Add my own service**, enter a name, and pa
 
 To delete a custom service, choose **Remove** on its row and confirm. This also clears its Canary alert choice and saved incident history. Use the star to unpin a service and keep it in the directory.
 
-Most alert choices are whole provider feeds. Grok Bot is filtered to its labelled notices. AWS and Azure report public notices, and their rows do not assert service health or recovery. Statuspage maintenance entries are excluded from incident alerts. A recovery notification requires an explicit resolution. A missing incident stays in the last known state until a successful check still omits it at least 24 hours after the first successful check that omitted it. The panel then labels it **No longer listed by provider** without sending a recovery alert. Feed failures retain cached incidents, and the panel marks older data as unknown. A purple canary means current status is unavailable. A purple dot beside an amber or red canary means cached incidents also need confirmation. Only feeds selected for alerts affect the bar indicator. Hover over the bird to see services with current incidents or unavailable status.
+Most alert choices are whole provider feeds. Grok Bot is filtered to its labelled notices. AWS and Azure show the latest public notice. If only notice feeds are selected and they are fresh, the bird stays neutral and the tooltip says **Public notices checked**. Service health and recovery require an incident feed. Statuspage maintenance entries are excluded from incident alerts. A recovery notification requires an explicit resolution. A missing incident stays in the last known state until a successful check still omits it at least 24 hours after the first successful check that omitted it. The panel then labels it **No longer listed by provider** without sending a recovery alert. Feed failures retain cached incidents, and the panel marks older data as unknown. A purple canary means current status is unavailable. A purple dot beside an amber or red canary means cached incidents also need confirmation. Only feeds selected for alerts affect the bar indicator. Hover over the bird to see services with current incidents or unavailable status.
 
 Local data lives in `$XDG_STATE_HOME/omarchy-service-outages` or `~/.local/state/omarchy-service-outages`. The only desktop dependencies beyond Omarchy are Python 3 and `notify-send`.
 
@@ -61,7 +61,7 @@ To disable the widget, run `omarchy plugin disable shaggyrs6.service-outages`.
 
 | Country picker | Add a custom service |
 | --- | --- |
-| ![Searchable country picker with quick choices and Browse all countries](screenshots/country-picker.png) | ![Add my own service form with name and public URL](screenshots/add-custom-service.png) |
+| ![Searchable country picker showing countries with local providers](screenshots/v0.4.2/countries-with-local-providers.png) | ![Add my own service form with name and public URL](screenshots/add-custom-service.png) |
 
 | Favourites and alert controls | Test alert in Settings |
 | --- | --- |
@@ -76,7 +76,7 @@ To disable the widget, run `omarchy plugin disable shaggyrs6.service-outages`.
 
 ## Contributing provider entries
 
-To contribute a provider directory entry, add its country code, service name and public outage URL to `LINKS` in `outages.py`. Add the service ID to the relevant category when it belongs outside internet and mobile. Add alternate names to `SEARCH_ALIASES` where they help people find the provider. Verify that the provider page opens and that its entry appears with the right country selected. Thanks to [@tolixx](https://github.com/tolixx) for the [Netherlands directory](https://github.com/shaggyrs6-netizen/omarchy-canary/pull/1).
+To contribute a provider directory entry, add its country code, service name and public outage URL to `LINKS` in `outages.py`. Add the service ID to the relevant category when it belongs outside internet and mobile. Add alternate names to `SEARCH_ALIASES` where they help people find the provider. Use `LINK_LABELS` when the provider link needs a more specific label. Run the catalogue integrity test, verify that the provider page opens, and check that its entry appears with the right country selected. Thanks to [@tolixx](https://github.com/tolixx) for the [Netherlands directory](https://github.com/shaggyrs6-netizen/omarchy-canary/pull/1).
 
 ## Running tests
 

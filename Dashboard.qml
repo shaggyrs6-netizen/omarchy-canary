@@ -36,20 +36,28 @@ Panel {
     readonly property var removingService: dataModel.rows.find(row => row.id === removingServiceId)
     readonly property string countryLabel: (dataModel.countries || {})[dataModel.country] || "United States"
     readonly property bool searchingCountries: countryQuery.trim().length > 0
-    readonly property bool showCountryResults: pickingCountry && (searchingCountries || browseCountries)
+    readonly property bool alertsPaused: dataModel.snoozeUntil > nowSeconds
+    readonly property string alertMuteText: {
+        if (!dataModel.rows.some(row => row.alert)) return ""
+        if (alertsPaused) return "Alerts paused"
+        if (!dataModel.quiet) return ""
+        const hour = new Date(nowSeconds * 1000).getHours()
+        return hour < 8 || hour >= 22 ? "Quiet hours active" : ""
+    }
     readonly property var affectedServices: dataModel.rows.filter(row =>
         (row.alert || row.favourite) && row.active && hasCurrentStatus(row, nowSeconds))
     readonly property var affectedServiceIds: affectedServices.map(row => row.id)
     readonly property bool backgroundNeeded: !dataModel.background && dataModel.rows.some(row => row.alert)
     readonly property var matchingCountries: {
-        if (!showCountryResults) return []
+        if (!pickingCountry) return []
         const countries = dataModel.countries || {}
         const term = searchText(countryQuery.trim())
         const aliases = {GB: ["uk", "great britain"], US: ["usa", "america"], TR: ["turkey"]}
         const codes = Object.keys(countries)
         const exact = codes.find(code => code.toLowerCase() === term || (aliases[code] || []).includes(term))
         if (exact) return [exact]
-        return codes.filter(code => (code !== "global" || searchingCountries)
+        const choices = searchingCountries || browseCountries ? codes : dataModel.providerCountries || []
+        return choices.filter(code => (code !== "global" || searchingCountries)
             && searchText(countries[code]).includes(term))
             .sort((a, b) => countries[a].localeCompare(countries[b]))
     }
@@ -99,7 +107,8 @@ Panel {
         const selected = rows.filter(row => row.alert)
         const known = selected.filter(row => hasCurrentStatus(row, now))
         const affected = known.filter(row => row.active)
-        const unknown = selected.filter(row => !known.includes(row))
+        const notices = selected.filter(row => row.noticeOnly && row.checkSucceeded && now - row.checked <= 900)
+        const unknown = selected.filter(row => !known.includes(row) && !notices.includes(row))
         const stale = selected.filter(row => row.missingActive || row.cachedActive && !known.includes(row)).length
         let level = "neutral"
         let detail = "No services selected for alerts"
@@ -112,12 +121,16 @@ Panel {
                 level = "unknown"
                 const count = unknown.length || stale
                 detail = "Status unavailable for " + count + (count === 1 ? " selected service" : " selected services")
-            } else {
+            } else if (known.length) {
                 level = "green"
-                detail = "No active incidents reported for selected services"
+                detail = notices.length ? "No active incidents reported by selected status feeds"
+                    : "No active incidents reported for selected services"
+            } else {
+                detail = "Public notices checked"
             }
         }
         if (stale) detail += " · " + stale + (stale === 1 ? " cached incident feed" : " cached incident feeds")
+        if (notices.length && level !== "neutral") detail += "\nPublic notice feeds checked: " + notices.length
         const affectedLimit = unknown.length ? 5 : 6
         const unknownLimit = 6 - Math.min(affected.length, affectedLimit)
         for (const row of affected.slice(0, affectedLimit))
@@ -134,7 +147,7 @@ Panel {
     Timer {
         interval: 15000
         repeat: true
-        running: root.dataModel.rows.some(row => row.alert || (row.favourite && row.kind === "feed"))
+        running: root.opened || root.dataModel.rows.some(row => row.alert || (row.favourite && row.kind === "feed"))
         onTriggered: root.nowSeconds = Date.now() / 1000
     }
     readonly property string helper: decodeURIComponent(Qt.resolvedUrl("outages.py").toString().replace(/^file:\/\//, ""))
@@ -150,6 +163,7 @@ Panel {
 
     function open() {
         page = "favourites"
+        nowSeconds = Date.now() / 1000
         errorMessage = ""
         testAlertSent = false
         controller.show()
@@ -363,6 +377,13 @@ Panel {
                         : "Awaiting first check")
                     font.pixelSize: Style.font.caption
                 }
+                Copy {
+                    Layout.fillWidth: true
+                    visible: root.page === "favourites" && !!root.alertMuteText
+                    text: root.alertMuteText
+                    font.bold: true
+                    font.pixelSize: Style.font.caption
+                }
 
                 ColumnLayout {
                     Layout.fillWidth: true
@@ -385,44 +406,33 @@ Panel {
                                 root.run(["country", root.matchingCountries[0]])
                         }
                     }
-                    Copy {
-                        Layout.fillWidth: true
-                        visible: !root.searchingCountries && !root.browseCountries
-                        text: "Quick choices"
-                        font.pixelSize: Style.font.caption
-                    }
-                    GridLayout {
-                        Layout.fillWidth: true
-                        visible: !root.searchingCountries && !root.browseCountries
-                        columns: 2
-                        Repeater {
-                            model: root.pickingCountry ? ["AU", "CA", "NL", "GB", "US"] : []
-                            delegate: CountryChoice {
-                                required property string modelData
-                                code: modelData
-                                Layout.fillWidth: true
-                                Layout.preferredWidth: 1
-                            }
-                        }
-                    }
                     RowLayout {
                         Layout.fillWidth: true
                         visible: !root.searchingCountries
                         Action {
-                            text: root.browseCountries ? "Quick choices" : "Browse all countries"
-                            onClicked: root.browseCountries = !root.browseCountries
+                            text: root.browseCountries ? "Show local coverage" : "Browse all countries"
+                            onClicked: {
+                                root.browseCountries = !root.browseCountries
+                                countryResults.positionViewAtBeginning()
+                            }
                         }
                         CountryChoice { code: "global" }
                     }
                     Copy {
-                        visible: root.showCountryResults && !root.matchingCountries.length
+                        Layout.fillWidth: true
+                        visible: !root.searchingCountries
+                        text: root.browseCountries ? "All countries" : "Countries with local providers"
+                        font.pixelSize: Style.font.caption
+                    }
+                    Copy {
+                        visible: root.searchingCountries && !root.matchingCountries.length
                         text: "No matching countries"
                     }
                     ListView {
                         id: countryResults
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        visible: root.showCountryResults && count > 0
+                        visible: count > 0
                         clip: true
                         model: root.matchingCountries
                         boundsBehavior: Flickable.StopAtBounds
@@ -486,9 +496,9 @@ Panel {
                                 onClicked: root.run(["quiet", String(!root.dataModel.quiet)])
                             }
                             Action {
-                                text: root.dataModel.snooze ? "Resume alerts" : "Pause alerts for one hour"
+                                text: root.alertsPaused ? "Resume alerts" : "Pause alerts for one hour"
                                 enabled: !worker.running
-                                onClicked: root.run(["snooze", String(!root.dataModel.snooze)])
+                                onClicked: root.run(["snooze", String(!root.alertsPaused)])
                             }
                             Action {
                                 text: worker.running && worker.command[2] === "test-alert" ? "Sending…" : "Send test alert"

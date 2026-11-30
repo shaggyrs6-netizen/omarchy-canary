@@ -1,6 +1,7 @@
 """Local incident cache and desktop notification helper."""
 import contextlib
 import datetime as dt
+from email.utils import parsedate_to_datetime
 import fcntl
 import http.client
 import ipaddress
@@ -542,7 +543,14 @@ def parse(source, data, kind=None):
             phase = match[1] if match else ""
             state = "resolved" if phase in ("resolved", "postmortem") else "active" if phase else "notice"
         severity = 2 if "outage" in categories else 1 if "disruption" in categories else 0
-        rows.append(incident(key, title, state, severity))
+        event = incident(key, title, state, severity)
+        if state == "notice" and (published := item.findtext("pubDate")):
+            try:
+                timestamp = parsedate_to_datetime(published)
+                event["publishedAt"] = timestamp.replace(tzinfo=timestamp.tzinfo or dt.timezone.utc).timestamp()
+            except (ValueError, OverflowError, OSError):
+                pass
+        rows.append(event)
     return rows
 
 CHECK_DEADLINE = 18
@@ -635,6 +643,10 @@ def merge(previous, incoming, now):
             elif state == "resolved" and old and old["state"] == "active":
                 changes.append(("resolved", row))
         event = dict(row, confirmed=now)
+        if state == "notice":
+            event["firstSeenAt"] = old.get("firstSeenAt", 0) if old else now
+            if old and "publishedAt" in old:
+                event.setdefault("publishedAt", old["publishedAt"])
         if state == "resolved" and old:
             if old["state"] == "active":
                 event["recoverySeenAt"] = now
@@ -768,7 +780,10 @@ def view(state):
                                            reported=bool(event.get("resolvedAt"))))
         active = [e for e in events if e["state"] == "active"]
         checked = data.get("checked", 0)
-        latest_notices = [e for e in events if e["state"] == "notice"]
+        latest_notice = max((e for e in events if e["state"] == "notice"),
+                            key=lambda e: (e.get("publishedAt", e.get("firstSeenAt", 0)),
+                                           e.get("firstSeenAt", 0)),
+                            default=None)
         if data.get("failures", 0) >= 3 or (checked and now - checked > 900):
             status = "Status unknown"
         elif not checked:
@@ -779,7 +794,7 @@ def view(state):
             status = f"{len(active)} active incident" + ("s" if len(active) != 1 else "")
         elif kind == "notices":
             status = "Official notice feed"
-        elif latest_notices:
+        elif latest_notice:
             status = "No confirmed active incident"
         else:
             status = "No active incident reported"
@@ -791,11 +806,15 @@ def view(state):
             status = "Last known incident · awaiting confirmation"
         elif fresh_active and stale_active and not data.get("failures") and now - checked <= 900:
             status = f"{len(fresh_active)} currently reported · {len(stale_active)} awaiting confirmation"
-        details = fresh_active + stale_active + unlisted[-1:] or latest_notices[:1]
+        details = fresh_active + stale_active + unlisted[-1:]
+        if not details and latest_notice:
+            details = [latest_notice]
+        check_succeeded = bool(checked and not data.get("failures"))
+        notice_only = kind == "notices"
         rows.append(dict(id=key, name=name, url=url, status=status, checked=checked,
                          active=bool(fresh_active), cachedActive=bool(active), missingActive=bool(stale_active), alert=key in state.get("alerts", []),
-                         healthKnown=bool(checked and not data.get("failures") and (not stale_active or fresh_active)
-                                          and kind != "notices"),
+                         noticeOnly=notice_only, checkSucceeded=check_succeeded,
+                         healthKnown=check_succeeded and not notice_only and bool(not stale_active or fresh_active),
                          kind="feed", sourceLabel="Canary alerts", aliases=SEARCH_ALIASES.get(key, ()),
                          category="Custom services" if key in custom else CATEGORY_BY_ID.get(key, "Apps & cloud"),
                          custom=key in custom, favourite=key in favourites,
@@ -828,6 +847,7 @@ def view(state):
                 showAll=state.get("showAll", False),
                 probe=state.get("probe", False), connection=state.get("connection", "unchecked"),
                 quiet=state.get("quiet", False), snooze=state.get("snooze", 0) > now,
+                snoozeUntil=state.get("snooze", 0),
                 attempt=state.get("attempt", 0), allFeedsFailed=state.get("allFeedsFailed", False))
 
 def save(state):
@@ -913,8 +933,9 @@ def run_refresh(command):
                          reopen=command == "open")
 
     state = read_state()
-    muted = state.get("snooze", 0) > time.time() or (
-        state.get("quiet") and (dt.datetime.now().hour < 8 or dt.datetime.now().hour >= 22))
+    now = time.time()
+    hour = dt.datetime.fromtimestamp(now).hour
+    muted = state.get("snooze", 0) > now or (state.get("quiet") and (hour < 8 or hour >= 22))
     if alerts and not muted:
         try:
             notify_incidents(alerts)

@@ -1,4 +1,5 @@
 import contextlib
+import datetime as dt
 import http.client
 import io
 import json
@@ -17,6 +18,105 @@ import outages
 
 
 class OutageTests(unittest.TestCase):
+    def test_public_notices_show_newest_by_publication_without_claiming_health(self):
+        def feed(*items):
+            rows = "".join(
+                f"<item><guid>{key}</guid><title>{title}</title><pubDate>{date}</pubDate></item>"
+                for key, title, date in items
+            )
+            return f"<rss><channel><title>Public notices</title>{rows}</channel></rss>".encode()
+
+        old = ("old", "Older notice", "Fri, 27 Nov 2026 08:00:00 GMT")
+        newest = ("new", "Newest notice", "Sun, 29 Nov 2026 08:00:00 GMT")
+        middle = ("middle", "Another new notice", "Sat, 28 Nov 2026 08:00:00 GMT")
+        for source in ("aws", "azure"):
+            now = dt.datetime(2026, 11, 30, tzinfo=dt.timezone.utc).timestamp()
+            with self.subTest(source=source), patch.object(outages.time, "time", return_value=now):
+                # Simulate a cache created before publication dates were stored.
+                stored = {"checked": now - 60, "events": [outages.incident(*old[:2], "notice")]}
+                incoming = outages.parse(source, feed(newest, middle, old))
+                self.assertGreater(incoming[0]["publishedAt"], incoming[1]["publishedAt"])
+                state, changes = outages.merge(stored, incoming, now)
+                self.assertEqual(changes, [("notice", incoming[0]), ("notice", incoming[1])])
+                result = outages.view({"sources": {source: state}, "alerts": [source]})
+                row = next(row for row in result["rows"] if row["id"] == source)
+                self.assertEqual(row["details"][0]["title"], "Newest notice")
+                self.assertTrue(row["noticeOnly"] and row["checkSucceeded"])
+                self.assertFalse(row["healthKnown"] or row["active"])
+                failed, changes = outages.merge(state, None, now + 1)
+                row = next(row for row in outages.view({"sources": {source: failed}})["rows"]
+                           if row["id"] == source)
+                self.assertFalse(row["checkSucceeded"])
+                self.assertEqual(row["details"][0]["title"], "Newest notice")
+                self.assertEqual(changes, [])
+
+    def test_muted_checks_update_cache_without_sending_or_replaying_alerts(self):
+        source = "aws"
+        night = dt.datetime(2026, 11, 30, 7, 0).timestamp()
+        day = dt.datetime(2026, 11, 30, 8, 0).timestamp()
+        muted = outages.incident("muted", "Notice during mute", "notice")
+        later = outages.incident("later", "Notice after mute", "notice")
+        for prefs in ({"quiet": True}, {"snooze": day}):
+            with self.subTest(prefs=prefs), tempfile.TemporaryDirectory() as folder, \
+                    patch.multiple(outages, STATE=Path(folder), SOURCES={source: outages.SOURCES[source]}), \
+                    patch.object(outages, "read_source", return_value=[muted]) as read, \
+                    patch.object(outages, "notify_incidents") as notify, \
+                    patch.object(outages.time, "time", return_value=night) as clock:
+                outages.save({"alerts": [source], "sources": {source: {"checked": night - 60}}, **prefs})
+                state = outages.run_refresh("refresh")
+                self.assertEqual(state["sources"][source]["events"][0]["id"], "muted")
+                self.assertEqual(outages.view(state)["snoozeUntil"], prefs.get("snooze", 0))
+                notify.assert_not_called()
+                clock.return_value = day
+                outages.run_refresh("refresh")
+                notify.assert_not_called()
+                clock.return_value += 60
+                read.return_value = [later, muted]
+                outages.run_refresh("refresh")
+                self.assertEqual(notify.call_count, 1)
+                self.assertEqual(notify.call_args.args[0][0][2], [("notice", later)])
+
+    def test_public_notices_without_dates_use_first_seen_time(self):
+        item = b"<item><guid>new</guid><title>Undated notice</title><pubDate>invalid</pubDate></item>"
+        new = outages.parse("aws", b"<rss><channel><title>Notices</title>" + item + b"</channel></rss>")[0]
+        self.assertNotIn("publishedAt", new)
+        old = outages.incident("old", "Older notice", "notice")
+        now = time.time()
+        baseline, changes = outages.merge({}, [old], now - 120)
+        self.assertEqual(changes, [])
+        current, _ = outages.merge(baseline, [new, old], now - 60)
+        current, changes = outages.merge(current, [old, new], now)
+        row = next(row for row in outages.view({"sources": {"aws": current}})["rows"] if row["id"] == "aws")
+        self.assertEqual(row["details"][0]["title"], "Undated notice")
+        self.assertEqual(changes, [])
+
+    def test_directory_catalogue_integrity(self):
+        feeds = set(outages.SOURCES)
+        links = set(outages.LINKS)
+        self.assertFalse(feeds & links)
+        category_ids = [key for keys in outages.CATEGORIES.values() for key in keys]
+        self.assertEqual(len(category_ids), len(set(category_ids)))
+        self.assertLessEqual(set(category_ids) | set(outages.SEARCH_ALIASES), feeds | links)
+        self.assertLessEqual(set(outages.LINK_LABELS), links)
+        self.assertLessEqual(set(outages.SOURCE_COUNTRIES), feeds)
+        url_ids = {}
+        for key, (country, _, _, url, *alert_help) in outages.LINKS.items():
+            with self.subTest(link=key):
+                self.assertIn(country, outages.COUNTRIES)
+                url_ids.setdefault(outages.service_url(url), set()).add(key)
+                for help_url in alert_help:
+                    self.assertTrue(outages.service_url(help_url))
+        for key, (_, _, endpoint, page) in outages.SOURCES.items():
+            with self.subTest(feed=key):
+                self.assertIn(outages.SOURCE_COUNTRIES.get(key, "global"), outages.COUNTRIES)
+                self.assertTrue(outages.service_url(endpoint))
+                url_ids.setdefault(outages.service_url(page), set()).add(key)
+        shared_pages = {frozenset(keys) for keys in url_ids.values() if len(keys) > 1}
+        self.assertLessEqual(shared_pages, {
+            frozenset({"att", "att-mobile"}),
+            frozenset({"fios", "verizon-mobile"}),
+        })
+
     def test_statuspage_and_grok_parsers(self):
         body = json.dumps({"incidents": [{
             "id": "abc", "name": "Service issue", "status": "resolved", "impact": "major",
