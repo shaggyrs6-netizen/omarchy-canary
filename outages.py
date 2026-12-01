@@ -389,6 +389,8 @@ LINK_LABELS = {
                      "natwest", "royal-mail"), "Provider status page"),
 }
 DEFAULT_FAVOURITES = ("openai", "grok", "xfinity", "facebook", "youtube")
+RELEASES_API = "https://api.github.com/repos/shaggyrs6-netizen/omarchy-canary/releases/latest"
+RELEASE_TAG_URL = "https://github.com/shaggyrs6-netizen/omarchy-canary/releases/tag/"
 LIMIT = 4 * 1024 * 1024
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "omarchy-service-outages"
 
@@ -618,6 +620,34 @@ def completed_checks(tasks, timeout):
 def connection():
     tasks = {key: (probe, target) for key, target in PROBES.items()}
     return any(result is True for _, result in completed_checks(tasks, CHECK_DEADLINE))
+
+def release_version(value):
+    match = re.fullmatch(r"v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})", value)
+    if not match:
+        raise ValueError("Expected a stable release version")
+    return tuple(map(int, match.groups()))
+
+def read_latest_release(url):
+    release = json.loads(fetch(url))
+    if release.get("draft") is not False or release.get("prerelease") is not False:
+        raise ValueError("Expected a published stable release")
+    tag = release["tag_name"]
+    release_version(tag)
+    return tag
+
+def check_update():
+    manifest = Path(__file__).with_name("manifest.json")
+    installed = release_version(json.loads(manifest.read_text(encoding="utf-8"))["version"])
+    checks = {"update check": (read_latest_release, RELEASES_API)}
+    tag = next((result for _, result in completed_checks(checks, 8)), None)
+    if tag is None:
+        return {"updateError": True}
+
+    latest = release_version(tag)
+    result = {"installedVersion": ".".join(map(str, installed)), "latestVersion": ".".join(map(str, latest))}
+    if latest > installed:
+        result["releaseUrl"] = RELEASE_TAG_URL + tag
+    return result
 
 def merge(previous, incoming, now):
     if incoming is None:
@@ -945,6 +975,9 @@ def run_refresh(command):
 
 def run_command(args):
     command = args[0]
+    if command == "check-update":
+        print(json.dumps(check_update()))
+        return
     if command == "test-alert":
         try:
             sent = send_notification(

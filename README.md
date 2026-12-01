@@ -10,6 +10,8 @@ Expand **Resolved recently · 24h** to see up to 12 recoveries from favourites a
 
 **Settings** has background checks, a local reachability check, quiet hours from 10 pm to 8 am, and a one-hour pause. The main panel shows when alerts are paused or quiet hours are active. Background checks and reachability start off. Background mode runs within the bar, checks every five minutes, and backs off on source errors. The local check tries HTTPS endpoints run by Google and Cloudflare and shows whether this PC can reach the internet.
 
+Select **Check for updates** in Settings to compare your installed version with the latest stable release on GitHub. When a newer version is available, **View release** opens its release page. Canary checks for updates only when asked and installation is manual.
+
 With **Show all services on main panel** off, background checks focus on favourites and alert-enabled feeds. Opening the panel or using **Check now** can refresh the full built-in directory. You can star services and change alert choices while a feed check is running. If alerts are enabled and background checks are off, the panel offers **Turn on background checks** so alerts can run while the panel is closed.
 
 If every feed in a check fails, the panel says so. Reopening the panel can retry a failed batch after one minute, even if its feeds are still waiting to retry.

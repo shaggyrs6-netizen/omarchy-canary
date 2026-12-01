@@ -13,11 +13,51 @@ from threading import Event
 import time
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import outages
 
 
 class OutageTests(unittest.TestCase):
+    def test_update_check_compares_versions_and_uses_own_release_page(self):
+        cases = [
+            ("v0.4.1", "0.4.1", False),
+            ("v0.4.2", "0.4.2", False),
+            ("v0.4.10", "0.4.10", True),
+        ]
+        for tag, version, available in cases:
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(outages, "STATE", Path(folder)), \
+                    patch.object(Path, "read_text", return_value='{"version": "0.4.2"}'), \
+                    patch.object(outages, "fetch", return_value=json.dumps({
+                        "tag_name": tag, "draft": False, "prerelease": False,
+                        "html_url": "https://example.org/ignored",
+                    }).encode()) as fetch, contextlib.redirect_stdout(io.StringIO()) as output:
+                outages.main(["check-update"])
+                fetch.assert_called_once_with(outages.RELEASES_API)
+                result = json.loads(output.getvalue())
+                self.assertEqual(result["installedVersion"], "0.4.2")
+                self.assertEqual(result["latestVersion"], version)
+                self.assertEqual(result.get("releaseUrl"), outages.RELEASE_TAG_URL + tag if available else None)
+                self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_update_check_reports_failure_for_invalid_or_unavailable_release(self):
+        responses = [
+            b"not JSON",
+            b'{"tag_name":"v0.5.0-beta","draft":false,"prerelease":true}',
+            b'{"tag_name":"v0.5.0","draft":true,"prerelease":false}',
+            b'{"tag_name":"v0.5.0/other","draft":false,"prerelease":false}',
+            HTTPError(outages.RELEASES_API, 403, "rate limit", None, None),
+        ]
+        for response in responses:
+            with self.subTest(response=response), patch.object(outages, "fetch") as fetch, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                if isinstance(response, HTTPError):
+                    fetch.side_effect = response
+                else:
+                    fetch.return_value = response
+                self.assertEqual(outages.check_update(), {"updateError": True})
+
     def test_public_notices_show_newest_by_publication_without_claiming_health(self):
         def feed(*items):
             rows = "".join(

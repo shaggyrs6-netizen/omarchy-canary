@@ -72,6 +72,7 @@ Panel {
     }
     property string errorMessage: ""
     property bool testAlertSent: false
+    property var updateResult: null
     property real nowSeconds: Date.now() / 1000
     property int previewStep: 0
     readonly property var indicator: {
@@ -265,6 +266,10 @@ Panel {
             try {
                 if (code !== 0) throw new Error("failed")
                 const result = JSON.parse(output.text)
+                if (operation === "check-update") {
+                    root.updateResult = result
+                    return
+                }
                 if (operation === "test-alert") {
                     if (!result.testAlertSent) throw new Error("notification failed")
                     root.testAlertSent = true
@@ -289,6 +294,10 @@ Panel {
                 if (root.opened && !root.dataModel.attempt && operation === "poll")
                     Qt.callLater(() => root.run(["visit"]))
             } catch (_) {
+                if (operation === "check-update") {
+                    root.updateResult = {updateError: true}
+                    return
+                }
                 root.errorMessage = operation === "add-custom" ? "Could not save the service. Try again."
                     : operation === "remove-custom" ? "Could not remove the service. Try again."
                     : operation === "country" ? "Could not save the country. Try again."
@@ -509,6 +518,38 @@ Panel {
                                 }
                             }
                             Copy { visible: root.testAlertSent; text: "Test alert sent." }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Action {
+                                    text: worker.running && worker.command[2] === "check-update"
+                                        ? "Checking for updates…" : "Check for updates"
+                                    enabled: !worker.running
+                                    onClicked: {
+                                        root.updateResult = null
+                                        root.run(["check-update"])
+                                    }
+                                }
+                                Action {
+                                    visible: !!root.updateResult?.releaseUrl
+                                    text: "View release"
+                                    onClicked: Qt.openUrlExternally(root.updateResult.releaseUrl)
+                                }
+                            }
+                            Copy {
+                                Layout.fillWidth: true
+                                visible: !!root.updateResult
+                                Accessible.role: Accessible.StaticText
+                                text: {
+                                    const result = root.updateResult
+                                    if (!result) return ""
+                                    if (result.updateError) return "Couldn’t check GitHub. Try again."
+                                    if (result.releaseUrl)
+                                        return "Canary v" + result.latestVersion + " is available. Installed v" + result.installedVersion + "."
+                                    if (result.latestVersion === result.installedVersion)
+                                        return "Canary v" + result.installedVersion + " is up to date."
+                                    return "Installed v" + result.installedVersion + ". Latest public release is v" + result.latestVersion + "."
+                                }
+                            }
                             Action {
                                 text: previewTimer.running ? "End colour preview" : "Preview bar colours"
                                 onClicked: {
