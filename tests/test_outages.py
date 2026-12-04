@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -187,7 +188,8 @@ class OutageTests(unittest.TestCase):
         github = next(row for row in view["rows"] if row["id"] == "github")
         self.assertTrue(github["cachedActive"])
         self.assertFalse(github["active"])
-        self.assertFalse(github["healthKnown"])
+        self.assertTrue(github["healthKnown"])
+        self.assertTrue(github["missingActive"])
         self.assertFalse(github["details"][0]["current"])
         severity = dict(incident, severity=2)
         state, changes = outages.merge(state, [severity], 5)
@@ -240,6 +242,105 @@ class OutageTests(unittest.TestCase):
         self.assertEqual(reappeared["events"][0]["state"], "active")
         _, changes = outages.merge(reappeared, [dict(incident, state="resolved")], expires + 3)
         self.assertEqual([change for change, _ in changes], ["resolved"])
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is needed to run the actual QML JavaScript")
+    def test_qml_distinguishes_awaiting_confirmation_and_unavailable_feeds(self):
+        now = 1000
+        incident = outages.incident("old", "Disappeared incident", "active")
+        cache, _ = outages.merge({}, [incident], now - 100)
+        missing, _ = outages.merge(cache, [], now)
+        failing, _ = outages.merge(missing, None, now + 1)
+        with patch.object(outages.time, "time", return_value=now):
+            def display(entry):
+                return next(row for row in outages.view({"alerts": ["github"], "sources": {"github": entry}})["rows"]
+                            if row["id"] == "github")
+
+            awaiting = display(missing)
+            unavailable = display(failing)
+            active = display(cache)
+        dashboard = Path(outages.__file__).with_name("Dashboard.qml").read_text()
+        start = dashboard.index("    function hasCurrentStatus")
+        functions = dashboard[start:dashboard.index("    Timer {", start)]
+        script = functions + """
+const {now, awaiting, unavailable, active} = JSON.parse(process.argv[1]);
+console.log(JSON.stringify([
+    serviceIndicator([awaiting], now),
+    serviceIndicator([unavailable], now),
+    serviceIndicator([awaiting], now + 901),
+    serviceIndicator([awaiting, {...active, name: "Another service"}], now),
+    feedFailureText(1), feedFailureText(2), feedFailureText(0)
+]));
+"""
+        result = subprocess.run(
+            ["node", "-e", script, json.dumps(dict(now=now, awaiting=awaiting, unavailable=unavailable, active=active))],
+            capture_output=True, text=True, check=True, timeout=5,
+        )
+        pending, failed, stale, mixed, one_failure, two_failures, no_failures = json.loads(result.stdout)
+        self.assertEqual(pending["level"], "neutral")
+        self.assertTrue(pending["stale"])
+        self.assertIn("Awaiting confirmation: GitHub", pending["detail"])
+        self.assertNotIn("Unavailable:", pending["detail"])
+        for result in (failed, stale):
+            self.assertEqual(result["level"], "unknown")
+            self.assertIn("Unavailable: GitHub", result["detail"])
+        self.assertEqual(mixed["level"], "amber")
+        self.assertIn("Awaiting confirmation: GitHub", mixed["detail"])
+        self.assertTrue(mixed["stale"])
+        self.assertTrue(one_failure.startswith("One status feed"))
+        self.assertTrue(two_failures.startswith("2 status feeds"))
+        self.assertEqual(no_failures, "")
+
+    def test_background_poll_retries_complete_failures_on_next_interval(self):
+        catalog = {key: outages.SOURCES[key] for key in ("github", "slack")}
+        now = 1000
+        for selected, probe_enabled in ((list(catalog), False), (["github"], True)):
+            with self.subTest(selected=selected, probe=probe_enabled), tempfile.TemporaryDirectory() as folder, \
+                    patch.multiple(outages, STATE=Path(folder), SOURCES=catalog), \
+                    patch.object(outages.time, "time", return_value=now) as clock, \
+                    patch.object(outages, "probe", return_value=False), \
+                    patch.object(outages, "read_source", return_value=None) as read:
+                outages.save({"background": True, "probe": probe_enabled, "favourites": selected})
+                for i in range(3):
+                    clock.return_value = now + i * outages.POLL_INTERVAL
+                    state = outages.run_refresh("poll")
+                    self.assertEqual(state["failedBatchSize"], len(selected))
+                    for source in state["sources"].values():
+                        self.assertEqual(source["failures"], i + 1)
+                        self.assertEqual(source["backoffFailures"], 0)
+                        self.assertEqual(source["retry"], clock.return_value + outages.POLL_INTERVAL)
+                read.reset_mock()
+                read.return_value = []
+                clock.return_value += outages.POLL_INTERVAL
+                state = outages.run_refresh("poll")
+                self.assertEqual(read.call_count, len(selected))
+                self.assertEqual(state["failedBatchSize"], 0)
+                self.assertTrue(all(source["failures"] == 0 for source in state["sources"].values()))
+
+    def test_poll_retry_slack_preserves_individual_backoff_and_batch_count(self):
+        catalog = {key: outages.SOURCES[key] for key in ("github", "slack")}
+        state = {"favourites": ["github"]}
+        now = 1000
+        with patch.object(outages, "SOURCES", catalog), \
+                patch.object(outages, "read_source", return_value=None) as read, \
+                patch.object(outages.time, "time", return_value=now) as clock:
+            outages.refresh(state, False, selected_only=True, polling=True)
+            self.assertEqual(outages.view(state)["failedBatchSize"], 1)
+            read.reset_mock()
+            clock.return_value = now + outages.POLL_INTERVAL - 0.05
+            outages.refresh(state, False, selected_only=True)
+            read.assert_not_called()
+            outages.refresh(state, False, selected_only=True, polling=True)
+            read.assert_called_once_with("github")
+            retry = state["sources"]["github"]["retry"]
+            self.assertEqual(retry, clock.return_value + 2 * outages.POLL_INTERVAL)
+            read.reset_mock()
+            read.return_value = []
+            clock.return_value += outages.POLL_INTERVAL
+            state["favourites"].append("slack")
+            outages.refresh(state, False, selected_only=True, polling=True)
+            read.assert_called_once_with("slack")
+            self.assertEqual(state["sources"]["github"]["retry"], retry)
+            self.assertEqual(outages.view(state)["failedBatchSize"], 0)
 
     def test_reopen_retries_a_failed_batch_with_its_own_rate_limit(self):
         catalog = {key: outages.SOURCES[key] for key in ("github", "slack")}

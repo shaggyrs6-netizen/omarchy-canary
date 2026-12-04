@@ -556,6 +556,8 @@ def parse(source, data, kind=None):
     return rows
 
 CHECK_DEADLINE = 18
+POLL_INTERVAL = 300
+POLL_RETRY_SLACK = 5
 REOPEN_RETRY_INTERVAL = 60
 MISSING_INCIDENT_GRACE = 24 * 60 * 60
 PROBES = {
@@ -697,7 +699,7 @@ def merge(previous, incoming, now):
     history = [row for row in events if row["state"] != "active"]
     return {"events": active[:350] + history[-600:], "checked": now, "failures": 0}, changes
 
-def refresh(state, force, commit=None, selected_only=False, reopen=False):
+def refresh(state, force, commit=None, selected_only=False, reopen=False, polling=False):
     now = time.time()
     sources = state.get("sources", {})
     catalog = source_catalog(state)
@@ -716,7 +718,8 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False):
         last_attempt = state.get("fullAttempt", last_attempt)
     if now - last_attempt < interval:
         return []
-    due = [key for key in eligible if force or retry_batch or now >= sources.get(key, {}).get("retry", 0)]
+    retry_clock = now + (POLL_RETRY_SLACK if polling else 0)
+    due = [key for key in eligible if force or retry_batch or retry_clock >= sources.get(key, {}).get("retry", 0)]
     tasks = {key: (read_source, key) if key in SOURCES else (read_custom_feed, catalog[key][2])
              for key in due}
     pending_probes = set(PROBES) if state.get("probe") else set()
@@ -736,6 +739,9 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False):
             reachable = reachable or result is not None
         if not pending_feeds and (reachable or not pending_probes):
             break
+    all_failed = bool(due) and not any(result is not None for result in completed.values())
+    retry_next_poll = all_failed and (len(due) > 1 or bool(state.get("probe") and not reachable))
+
     def apply(current):
         alerts = []
         subscriptions = set(current.get("alerts", [])) & set(state.get("alerts", []))
@@ -744,7 +750,8 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False):
         if not selected_only:
             current["fullAttempt"] = now
         if due:
-            current["allFeedsFailed"] = not any(result is not None for result in completed.values())
+            current["allFeedsFailed"] = all_failed
+            current["failedBatchSize"] = len(due) if all_failed else 0
         current_catalog = source_catalog(current)
         current_sources = current.setdefault("sources", {})
         for key in due:
@@ -753,9 +760,16 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False):
             if key in pending_feeds:
                 diagnostic(key, "refresh deadline exceeded")
             result = completed.get(key)
-            entry, changes = merge(current_sources.get(key, {}), result, now)
+            previous = current_sources.get(key, {})
+            entry, changes = merge(previous, result, now)
             if result is None:
-                entry["retry"] = now + min(1800, 300 * 2 ** min(entry["failures"] - 1, 3))
+                backoff_failures = previous.get("backoffFailures", previous.get("failures", 0))
+                if not retry_next_poll:
+                    backoff_failures += 1
+                entry["backoffFailures"] = backoff_failures
+                delay = POLL_INTERVAL if retry_next_poll else min(
+                    1800, POLL_INTERVAL * 2 ** min(backoff_failures - 1, 3))
+                entry["retry"] = now + delay
             current_sources[key] = entry
             if key in subscriptions and changes:
                 alerts.append((current_catalog[key][0], current_catalog[key][3], changes))
@@ -844,7 +858,7 @@ def view(state):
         rows.append(dict(id=key, name=name, url=url, status=status, checked=checked,
                          active=bool(fresh_active), cachedActive=bool(active), missingActive=bool(stale_active), alert=key in state.get("alerts", []),
                          noticeOnly=notice_only, checkSucceeded=check_succeeded,
-                         healthKnown=check_succeeded and not notice_only and bool(not stale_active or fresh_active),
+                         healthKnown=check_succeeded and not notice_only,
                          kind="feed", sourceLabel="Canary alerts", aliases=SEARCH_ALIASES.get(key, ()),
                          category="Custom services" if key in custom else CATEGORY_BY_ID.get(key, "Apps & cloud"),
                          custom=key in custom, favourite=key in favourites,
@@ -878,7 +892,8 @@ def view(state):
                 probe=state.get("probe", False), connection=state.get("connection", "unchecked"),
                 quiet=state.get("quiet", False), snooze=state.get("snooze", 0) > now,
                 snoozeUntil=state.get("snooze", 0),
-                attempt=state.get("attempt", 0), allFeedsFailed=state.get("allFeedsFailed", False))
+                attempt=state.get("attempt", 0), allFeedsFailed=state.get("allFeedsFailed", False),
+                failedBatchSize=state.get("failedBatchSize", 0))
 
 def save(state):
     state["revision"] = state.get("revision", 0) + 1
@@ -960,7 +975,7 @@ def run_refresh(command):
             return state
         alerts = refresh(state, command == "refresh", commit_refresh,
                          selected_only=command == "poll" and not state.get("showAll"),
-                         reopen=command == "open")
+                         reopen=command == "open", polling=command == "poll")
 
     state = read_state()
     now = time.time()

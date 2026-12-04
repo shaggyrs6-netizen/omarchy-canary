@@ -108,6 +108,7 @@ Panel {
         const selected = rows.filter(row => row.alert)
         const known = selected.filter(row => hasCurrentStatus(row, now))
         const affected = known.filter(row => row.active)
+        const awaiting = known.filter(row => row.missingActive)
         const notices = selected.filter(row => row.noticeOnly && row.checkSucceeded && now - row.checked <= 900)
         const unknown = selected.filter(row => !known.includes(row) && !notices.includes(row))
         const stale = selected.filter(row => row.missingActive || row.cachedActive && !known.includes(row)).length
@@ -118,10 +119,12 @@ Panel {
                 level = affected.length === 1 ? "amber" : "red"
                 detail = affected.length === 1 ? "1 selected service affected" : affected.length + " selected services affected"
                 if (unknown.length) detail += " · " + unknown.length + " without current status"
-            } else if (stale || unknown.length) {
+            } else if (unknown.length) {
                 level = "unknown"
-                const count = unknown.length || stale
+                const count = unknown.length
                 detail = "Status unavailable for " + count + (count === 1 ? " selected service" : " selected services")
+            } else if (awaiting.length) {
+                detail = "Feeds checked · previous incidents awaiting confirmation"
             } else if (known.length) {
                 level = "green"
                 detail = notices.length ? "No active incidents reported by selected status feeds"
@@ -131,7 +134,8 @@ Panel {
             }
         }
         if (stale) detail += " · " + stale + (stale === 1 ? " cached incident feed" : " cached incident feeds")
-        if (notices.length && level !== "neutral") detail += "\nPublic notice feeds checked: " + notices.length
+        if (notices.length && (level !== "neutral" || awaiting.length))
+            detail += "\nPublic notice feeds checked: " + notices.length
         const affectedLimit = unknown.length ? 5 : 6
         const unknownLimit = 6 - Math.min(affected.length, affectedLimit)
         for (const row of affected.slice(0, affectedLimit))
@@ -142,7 +146,18 @@ Panel {
             detail += "\nUnavailable: " + row.name
         if (unknown.length > unknownLimit)
             detail += "\n+" + (unknown.length - unknownLimit) + " more unavailable · open Canary for details"
+        const awaitingLimit = Math.max(0, 6 - Math.min(affected.length, affectedLimit) - Math.min(unknown.length, unknownLimit))
+        for (const row of awaiting.slice(0, awaitingLimit))
+            detail += "\nAwaiting confirmation: " + row.name
+        if (awaiting.length > awaitingLimit)
+            detail += "\n+" + (awaiting.length - awaitingLimit) + " more awaiting confirmation · open Canary for details"
         return {level: level, detail: detail, stale: stale > 0}
+    }
+
+    function feedFailureText(count) {
+        if (count === 1) return "One status feed didn’t respond in the last feed check."
+        if (count > 1) return count + " status feeds didn’t respond in the last feed check."
+        return ""
     }
 
     Timer {
@@ -378,12 +393,16 @@ Panel {
                 }
                 Copy {
                     Layout.fillWidth: true
-                        visible: !!root.errorMessage || (!root.addingCustom && !root.pickingCountry && !root.confirmingRemoval)
-                    text: root.errorMessage || (root.dataModel.allFeedsFailed
-                        ? "Couldn’t reach any status feeds in the last check."
-                        : root.dataModel.attempt
+                    visible: !!root.errorMessage || (!root.addingCustom && !root.pickingCountry && !root.confirmingRemoval)
+                    text: root.errorMessage || (root.dataModel.attempt
                         ? "Last refresh attempt " + root.timeOfDay(root.dataModel.attempt)
                         : "Awaiting first check")
+                    font.pixelSize: Style.font.caption
+                }
+                Copy {
+                    Layout.fillWidth: true
+                    visible: root.page === "favourites" && !!text
+                    text: root.feedFailureText(root.dataModel.failedBatchSize)
                     font.pixelSize: Style.font.caption
                 }
                 Copy {
