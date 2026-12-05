@@ -1,0 +1,90 @@
+name: Canary health check
+
+on:
+  schedule:
+    - cron: "23 13 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: canary-health-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    outputs:
+      findings: ${{ steps.check.outputs.findings }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Download pinned Lychee
+        shell: bash
+        run: |
+          release=lychee-v0.24.2
+          platform=lychee-x86_64-unknown-linux-gnu
+          archive="$RUNNER_TEMP/lychee.tar.gz"
+          curl --fail --silent --show-error --location --max-time 60 \
+            "https://github.com/lycheeverse/lychee/releases/download/$release/$platform.tar.gz" \
+            --output "$archive"
+          printf '%s  %s\n' 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a "$archive" |
+            sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" --strip-components=1 "$platform/lychee"
+      - name: Check public links and feeds
+        id: check
+        shell: bash
+        run: |
+          links=0
+          feeds=0
+          python3 -B check_health.py links --lychee "$RUNNER_TEMP/lychee" > "$RUNNER_TEMP/links.md" || links=$?
+          python3 -B check_health.py feeds > "$RUNNER_TEMP/feeds.md" || feeds=$?
+          cat "$RUNNER_TEMP/links.md" "$RUNNER_TEMP/feeds.md" >> "$GITHUB_STEP_SUMMARY"
+          if (( links > 1 || feeds > 1 )); then
+            exit 1
+          fi
+          if (( links == 1 || feeds == 1 )); then
+            marker=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
+            {
+              printf 'findings<<%s\n' "$marker"
+              for report in "$RUNNER_TEMP/links.md" "$RUNNER_TEMP/feeds.md"; do
+                head -n 50 "$report"
+                printf '\n'
+              done
+              printf '%s\n' "$marker"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+  report:
+    needs: check
+    if: needs.check.outputs.findings != '' && github.repository == 'shaggyrs6-netizen/omarchy-canary'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      issues: write
+    steps:
+      - name: Create or update the health check issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FINDINGS: ${{ needs.check.outputs.findings }}
+        run: |
+          title="Weekly Canary health check"
+          number=$(gh issue list --repo "$GH_REPO" --state open --limit 200 --json number,title \
+            --jq 'first(.[] | select(.title == "Weekly Canary health check")) | .number')
+          body="$RUNNER_TEMP/health-issue.md"
+          {
+            printf 'Latest run and full results: %s/%s/actions/runs/%s\n\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf '%s\n' "$FINDINGS"
+          } > "$body"
+          if [[ -n "$number" ]]; then
+            gh issue edit "$number" --repo "$GH_REPO" --body-file "$body"
+          else
+            gh issue create --repo "$GH_REPO" --title "$title" --body-file "$body"
+          fi

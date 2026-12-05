@@ -22,31 +22,60 @@ Panel {
     property bool browseCountries: false
     property string addedServiceId: ""
     property string removingServiceId: ""
+    property string componentServiceId: ""
+    property string componentReturnPage: "favourites"
+    property string componentQuery: ""
+    property var componentChoices: null
+    property var selectedComponents: []
     property bool recoveriesExpanded: false
+    property bool maintenanceExpanded: false
     property bool openPending: false
+    property string connectivity: "unknown"
+    property bool initialPollPending: true
+    readonly property string pollNetwork: {
+        if (connectivity === "none" || connectivity === "portal")
+            return "offline"
+        if (connectivity === "limited") return "limited"
+        return "unknown"
+    }
+    property bool sawConnectionLoss: false
+    onConnectivityChanged: {
+        if (connectivity === "full") {
+            if (sawConnectionLoss && dataModel.background) reconnectTimer.restart()
+            sawConnectionLoss = false
+        } else {
+            reconnectTimer.stop()
+            if (connectivity !== "unknown") sawConnectionLoss = true
+        }
+    }
     readonly property var recentRecoveries: (dataModel.recoveries || []).filter(
         entry => nowSeconds - entry.at < 86400)
+    readonly property var upcomingMaintenance: (dataModel.upcomingMaintenance || []).filter(
+        entry => entry.start > nowSeconds && nowSeconds - entry.checked <= 3600)
     property string removalReturnPage: "favourites"
     readonly property bool settings: page === "settings"
+    readonly property bool showingStatusKey: page === "status-key"
     readonly property bool directory: page === "directory"
     readonly property bool pickingCountry: page === "country"
     readonly property bool addingCustom: page === "custom"
     readonly property bool confirmingRemoval: page === "remove"
+    readonly property bool pickingComponents: page === "components"
+    readonly property var componentService: dataModel.rows.find(row => row.id === componentServiceId)
     readonly property var addedService: dataModel.rows.find(row => row.id === addedServiceId)
     readonly property var removingService: dataModel.rows.find(row => row.id === removingServiceId)
     readonly property string countryLabel: (dataModel.countries || {})[dataModel.country] || "United States"
     readonly property bool searchingCountries: countryQuery.trim().length > 0
     readonly property bool alertsPaused: dataModel.snoozeUntil > nowSeconds
+    readonly property real quietUntil: dataModel.quiet ? quietHoursEnd(nowSeconds) : 0
     readonly property string alertMuteText: {
+        if (alertsPaused) return "Alerts paused until " + shortTime(dataModel.snoozeUntil)
         if (!dataModel.rows.some(row => row.alert)) return ""
-        if (alertsPaused) return "Alerts paused"
-        if (!dataModel.quiet) return ""
-        const hour = new Date(nowSeconds * 1000).getHours()
-        return hour < 8 || hour >= 22 ? "Quiet hours active" : ""
+        return quietUntil ? "Quiet hours active until " + shortTime(quietUntil) : ""
     }
-    readonly property var affectedServices: dataModel.rows.filter(row =>
-        (row.alert || row.favourite) && row.active && hasCurrentStatus(row, nowSeconds))
-    readonly property var affectedServiceIds: affectedServices.map(row => row.id)
+    readonly property var affectedServices: incidentServices(dataModel.rows, nowSeconds, false)
+    readonly property var lastKnownServices: incidentServices(dataModel.rows, nowSeconds, true)
+    readonly property var incidentServiceIds: affectedServices.concat(lastKnownServices).map(row => row.id)
+    readonly property var verdict: verdictFor(dataModel, connectivity, nowSeconds)
     readonly property bool backgroundNeeded: !dataModel.background && dataModel.rows.some(row => row.alert)
     readonly property var matchingCountries: {
         if (!pickingCountry) return []
@@ -62,9 +91,9 @@ Panel {
             .sort((a, b) => countries[a].localeCompare(countries[b]))
     }
     readonly property var visibleServices: {
-        if (settings || pickingCountry || addingCustom || confirmingRemoval) return []
+        if (settings || showingStatusKey || pickingCountry || addingCustom || confirmingRemoval) return []
         if (!directory) return dataModel.rows.filter(row => (row.favourite || row.alert || (dataModel.showAll && row.inDirectory))
-            && !affectedServiceIds.includes(row.id))
+            && !incidentServiceIds.includes(row.id))
         const term = searchText(query.trim())
         return dataModel.rows.filter(row => row.inDirectory
             && (!serviceCategory || row.category === serviceCategory) && searchText(
@@ -77,12 +106,19 @@ Panel {
     property int previewStep: 0
     readonly property var indicator: {
         if (!previewTimer.running) return serviceIndicator(dataModel.rows, nowSeconds)
-        const affected = previewStep % 3
-        const sample = serviceIndicator([
-            {name: "Example service A", alert: true, healthKnown: true, checked: nowSeconds, active: affected >= 1},
-            {name: "Example service B", alert: true, healthKnown: true, checked: nowSeconds, active: affected >= 2}
-        ], nowSeconds)
-        return {level: sample.level, detail: "Preview · " + sample.detail}
+        const step = previewStep % 7
+        const count = step === 3 ? 3 : step === 6 ? 2 : step > 0 ? 1 : 0
+        const rows = ["Example service A", "Example service B", "Example service C"].slice(0, count).map(
+            (name, index) => ({
+                name, alert: true, checked: nowSeconds,
+                healthKnown: step !== 4 && !(step === 6 && index === 1),
+                active: step === 2 || step === 3 || (step === 6 && index === 0),
+                missingActive: step === 5,
+                cachedActive: step === 6 && index === 1
+            }))
+        const sample = serviceIndicator(rows, nowSeconds)
+        sample.detail = "Preview · " + sample.detail
+        return sample
     }
 
     function previewColours() {
@@ -96,7 +132,7 @@ Panel {
         repeat: true
         onTriggered: {
             root.previewStep += 1
-            if (root.previewStep >= 15) stop()
+            if (root.previewStep >= 14) stop()
         }
     }
 
@@ -104,10 +140,47 @@ Panel {
         return row.healthKnown && now - row.checked <= 900
     }
 
+    function incidentServices(rows, now, lastKnown) {
+        return rows.filter(row => (row.alert || row.favourite) && (lastKnown
+            ? row.cachedActive && !hasCurrentStatus(row, now)
+            : row.active && hasCurrentStatus(row, now)))
+    }
+
+    function incidentCardStatus(row, now, lastKnown) {
+        if (lastKnown) {
+            return row.checkSucceeded
+                ? "Last known · status check is stale"
+                : "Last known · status feed unavailable"
+        }
+        if (row.checked && now - row.checked > 900) return "Status unknown · last check is stale"
+        return row.status
+    }
+
+    function serviceLinkLabel(row) {
+        if (row.kind === "feed") return row.noticeOnly ? "Public notices" : "Status page"
+        switch (row.sourceLabel) {
+        case "Provider status page": return "Status page"
+        case "Provider support": return "Support page"
+        case "Provider diagnostics": return "Diagnostics"
+        case "Provider status and support": return "Status and support"
+        case "Provider fault reporting": return "Fault reporting"
+        case "Provider maintenance notices":
+        case "Official maintenance notices": return "Maintenance notices"
+        case "Provider known issues": return "Known issues"
+        case "Community outage reports":
+        case "Network outage reports": return "Outage reports"
+        case "Community status dashboard": return "Status dashboard"
+        case "Provider outage checker":
+            return (row.status || "").toLowerCase().includes("outage map") ? "Outage map" : "Outage checker"
+        default: return "Provider page"
+        }
+    }
+
     function serviceIndicator(rows, now) {
         const selected = rows.filter(row => row.alert)
         const known = selected.filter(row => hasCurrentStatus(row, now))
         const affected = known.filter(row => row.active)
+        const affectedFavourites = incidentServices(rows, now, false).filter(row => !row.alert).length
         const awaiting = known.filter(row => row.missingActive)
         const notices = selected.filter(row => row.noticeOnly && row.checkSucceeded && now - row.checked <= 900)
         const unknown = selected.filter(row => !known.includes(row) && !notices.includes(row))
@@ -117,7 +190,8 @@ Panel {
         if (selected.length) {
             if (affected.length) {
                 level = affected.length === 1 ? "amber" : "red"
-                detail = affected.length === 1 ? "1 selected service affected" : affected.length + " selected services affected"
+                detail = affected.length === 1 ? "1 alert-enabled service affected"
+                    : affected.length + " alert-enabled services affected"
                 if (unknown.length) detail += " · " + unknown.length + " without current status"
             } else if (unknown.length) {
                 level = "unknown"
@@ -151,13 +225,76 @@ Panel {
             detail += "\nAwaiting confirmation: " + row.name
         if (awaiting.length > awaitingLimit)
             detail += "\n+" + (awaiting.length - awaitingLimit) + " more awaiting confirmation · open Canary for details"
-        return {level: level, detail: detail, stale: stale > 0}
+        if (affectedFavourites)
+            detail += "\nAffected favourites with alerts off: " + affectedFavourites
+        return {level: level, detail: detail, stale: stale > 0, affectedCount: affected.length}
     }
 
     function feedFailureText(count) {
         if (count === 1) return "One status feed didn’t respond in the last feed check."
         if (count > 1) return count + " status feeds didn’t respond in the last feed check."
         return ""
+    }
+
+    function readConnectivity(code, output) {
+        const value = output.trim()
+        return code === 0 && ["none", "portal", "limited", "full"].includes(value) ? value : "unknown"
+    }
+
+    function verdictFor(model, network, now) {
+        const watched = model.rows.filter(row => row.kind === "feed" && (row.alert || row.favourite))
+        const current = watched.filter(row => hasCurrentStatus(row, now))
+        const affected = current.filter(row => row.active)
+        const notices = watched.filter(row => row.noticeOnly && row.checkSucceeded && now - row.checked <= 900)
+        const unavailable = watched.length - current.length - notices.length
+        let service
+        if (affected.length === 1) service = affected[0].name + " reports an active incident"
+        else if (affected.length > 1) service = affected.length + " services report active incidents"
+        else if (!watched.length) service = "No favourite or alert-enabled status feeds"
+        else if (!model.attempt && unavailable === watched.length) service = "Waiting for the first service check"
+        else if (unavailable) service = "Current status unavailable for " + unavailable
+            + (unavailable === 1 ? " watched service" : " watched services")
+        else if (current.some(row => row.missingActive)) service = "Previous incidents await confirmation"
+        else if (current.length) service = "No active incidents reported by watched status feeds"
+        else service = "Public notice feeds checked"
+
+        const checked = model.connectionChecked ?? model.attempt
+        const recentProbe = model.probe && checked && now - checked <= 900
+        const reachable = network === "full" || (recentProbe && model.connection === "reachable")
+        const diagnosis = recentProbe && model.connection === "unverified" ? ({
+            dns: "DNS lookup failed",
+            route: "No network route to the check servers",
+            tls: "Secure connection failed (TLS)"
+        }[model.connectionReason] || "") : ""
+        const failure = diagnosis ? "Last connection check · " + diagnosis : ""
+        const networkDetail = failure ? failure + "\n" + service : service
+        if (network === "portal") return {headline: "This network needs you to sign in", detail: service}
+        if (network === "none") return {headline: "Internet connection unavailable", detail: networkDetail}
+        if (network === "limited") return {headline: "Internet connectivity is limited", detail: networkDetail}
+
+        if (reachable && affected.length) return {headline: "Internet reachable · " + service, detail: ""}
+        const connection = reachable ? "Internet reachable"
+            : model.probe ? failure || "Internet reachability unverified" : "Internet reachability not checked"
+        return {headline: service, detail: connection}
+    }
+
+    function relativeTime(timestamp, now) {
+        const minutes = Math.floor(Math.max(0, now - timestamp) / 60)
+        if (minutes < 1) return "just now"
+        if (minutes < 60) return minutes + " min ago"
+        const hours = Math.floor(minutes / 60)
+        if (hours < 24) return hours + (hours === 1 ? " hour ago" : " hours ago")
+        const days = Math.floor(hours / 24)
+        return days + (days === 1 ? " day ago" : " days ago")
+    }
+
+    function quietHoursEnd(now) {
+        const end = new Date(now * 1000)
+        const hour = end.getHours()
+        if (hour >= 8 && hour < 22) return 0
+        if (hour >= 22) end.setDate(end.getDate() + 1)
+        end.setHours(8, 0, 0, 0)
+        return end.getTime() / 1000
     }
 
     Timer {
@@ -173,8 +310,16 @@ Panel {
         return new Date(timestamp * 1000).toLocaleString(Qt.locale(I18n.formatLocale))
     }
 
-    function timeOfDay(timestamp) {
-        return new Date(timestamp * 1000).toLocaleTimeString(Qt.locale(I18n.formatLocale))
+    function shortTime(timestamp) {
+        return new Date(timestamp * 1000).toLocaleTimeString(Qt.locale(I18n.formatLocale), Locale.ShortFormat)
+    }
+
+    function maintenanceTime(start, end) {
+        const locale = Qt.locale(I18n.formatLocale)
+        const firstDay = new Date(start * 1000).toLocaleDateString(locale, Locale.ShortFormat)
+        const lastDay = new Date(end * 1000).toLocaleDateString(locale, Locale.ShortFormat)
+        return firstDay + " · " + shortTime(start) + " – "
+            + (firstDay === lastDay ? "" : lastDay + " · ") + shortTime(end)
     }
 
     function open() {
@@ -190,7 +335,10 @@ Panel {
         return value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
     }
     function goBack() {
-        if (confirmingRemoval) {
+        if (pickingComponents) {
+            page = componentReturnPage
+            componentServiceId = ""
+        } else if (confirmingRemoval) {
             page = removalReturnPage
             removingServiceId = ""
         } else if (pickingCountry || addingCustom) {
@@ -204,8 +352,17 @@ Panel {
         }
         errorMessage = ""
     }
+    function openComponents(row) {
+        componentReturnPage = page
+        componentServiceId = row.id
+        componentQuery = ""
+        componentChoices = null
+        selectedComponents = row.alertComponents.slice()
+        page = "components"
+        run(["components", row.id])
+    }
     function run(args) {
-        const checking = ["refresh", "open", "visit", "poll"].includes(args[0])
+        const checking = ["refresh", "open", "visit", "poll", "reconnect"].includes(args[0])
         const process = checking ? refreshWorker : worker
         if (process.running) {
             if (args[0] === "open") openPending = true
@@ -215,7 +372,7 @@ Panel {
         process.command = ["python3", helper].concat(args)
         process.running = true
     }
-    Component.onCompleted: run(["poll"])
+    Component.onCompleted: networkStatus.running = true
 
     component Copy: Text {
         textFormat: Text.PlainText
@@ -223,6 +380,20 @@ Panel {
         font.family: root.bar ? root.bar.fontFamily : Style.font.family
         font.pixelSize: Style.font.body
         wrapMode: Text.Wrap
+    }
+    component CheckTime: Copy {
+        id: checkTime
+        required property string prefix
+        property real timestamp: 0
+        visible: timestamp > 0
+        font.pixelSize: Style.font.caption
+        text: visible ? prefix + " " + root.relativeTime(timestamp, root.nowSeconds) : ""
+        Accessible.description: visible ? root.when(timestamp) : ""
+        HoverHandler { id: timeHover }
+        PanelToolTip {
+            visible: checkTime.visible && timeHover.hovered
+            text: checkTime.visible ? root.when(checkTime.timestamp) : ""
+        }
     }
     component Action: Controls.Button {
         id: action
@@ -252,6 +423,41 @@ Panel {
             color: Qt.alpha(root.ink, 0.06)
             border.color: Qt.alpha(root.ink, field.activeFocus ? 0.7 : 0.18)
         }
+    }
+    component SettingSwitch: Toggle {
+        id: setting
+        required property string preference
+        Layout.fillWidth: true
+        foreground: root.ink
+        fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+        checked: !!root.dataModel[preference]
+        enabled: !worker.running
+        opacity: enabled ? 1 : 0.6
+        Accessible.role: Accessible.CheckBox
+        Accessible.name: label
+        Accessible.description: description
+        Accessible.checkable: true
+        Accessible.checked: checked
+        Accessible.onPressAction: if (setting.enabled) setting.clicked()
+        onClicked: {
+            if (!enabled) return
+            const args = [preference, String(!checked)]
+            if (preference === "background") args.push(root.pollNetwork)
+            root.run(args)
+        }
+    }
+    component ExternalAction: Action {
+        id: link
+        required property string destination
+        required property string destinationUrl
+        property string serviceName: ""
+        text: destination + " ↗"
+        Accessible.role: Accessible.Link
+        Accessible.name: link.destination + (link.serviceName ? " for " + link.serviceName : "")
+        Accessible.description: "Opens in browser"
+        Accessible.onPressAction: if (link.enabled) link.clicked()
+        enabled: !!destinationUrl
+        onClicked: Qt.openUrlExternally(destinationUrl)
     }
     component CountryChoice: Action {
         id: choice
@@ -290,6 +496,11 @@ Panel {
                     root.testAlertSent = true
                     return
                 }
+                if (operation === "components") {
+                    if (root.pickingComponents && result.componentService === root.componentServiceId)
+                        root.componentChoices = result.components
+                    return
+                }
                 if (result.inputError) {
                     root.errorMessage = result.inputError
                     return
@@ -306,6 +517,8 @@ Panel {
                     root.addedServiceId = result.added
                 if (operation === "remove-custom" && root.confirmingRemoval)
                     root.goBack()
+                if (operation === "alert-components" && root.pickingComponents)
+                    root.goBack()
                 if (root.opened && !root.dataModel.attempt && operation === "poll")
                     Qt.callLater(() => root.run(["visit"]))
             } catch (_) {
@@ -317,6 +530,7 @@ Panel {
                     : operation === "remove-custom" ? "Could not remove the service. Try again."
                     : operation === "country" ? "Could not save the country. Try again."
                     : operation === "test-alert" ? "Could not send the test alert. Try again."
+                    : operation === "components" ? "Could not load the component list. Try again."
                     : process === refreshWorker ? "Could not complete the check. Try Check now."
                     : "Could not save the change. Try again."
             }
@@ -324,11 +538,41 @@ Panel {
     }
     CanaryWorker { id: worker }
     CanaryWorker { id: refreshWorker }
+    Process {
+        id: networkStatus
+        // Read NetworkManager's cached state directly. This is not a connectivity probe.
+        command: ["timeout", "3", "nmcli", "-t", "-f", "CONNECTIVITY", "general", "status"]
+        environment: ({LC_ALL: "C"})
+        stdout: StdioCollector { id: connectivityOutput; waitForEnd: true }
+        onExited: function(code) {
+            root.connectivity = root.readConnectivity(code, connectivityOutput.text)
+            if (root.initialPollPending) {
+                root.initialPollPending = false
+                root.run(["poll", root.pollNetwork])
+            }
+        }
+    }
+    Timer {
+        interval: 3000
+        repeat: true
+        triggeredOnStart: true
+        running: root.opened || !!root.dataModel.background
+        onTriggered: networkStatus.running = true
+    }
+    Timer {
+        id: reconnectTimer
+        interval: 6000
+        onTriggered: {
+            if (!root.dataModel.background || root.connectivity !== "full") return
+            if (refreshWorker.running || worker.running) restart()
+            else root.run(["reconnect"])
+        }
+    }
     Timer {
         interval: 300000
         repeat: true
         running: !!root.dataModel.background
-        onTriggered: root.run(["poll"])
+        onTriggered: root.run(["poll", root.pollNetwork])
     }
     Timer {
         interval: 60000
@@ -367,19 +611,20 @@ Panel {
                     Layout.fillWidth: true
                     Copy {
                         Layout.fillWidth: true
-                        text: "Omarchy Canary"
+                        text: root.showingStatusKey ? "Bird status key" : "Omarchy Canary"
                         font.pixelSize: Style.font.subtitle
                         font.bold: true
                     }
                     Action {
-                        visible: !root.addingCustom && !root.pickingCountry && !root.confirmingRemoval
+                        visible: !root.showingStatusKey && !root.addingCustom && !root.pickingCountry
+                            && !root.confirmingRemoval && !root.pickingComponents
                         text: refreshWorker.running ? "Checking…" : "Check now"
                         enabled: !refreshWorker.running
                         onClicked: root.run(["refresh"])
                     }
                     Action {
                         text: root.page === "favourites" ? "Add a service" : "Back"
-                        enabled: !worker.running || !["add-custom", "remove-custom"].includes(worker.command[2])
+                        enabled: !worker.running || !["add-custom", "remove-custom", "alert-components"].includes(worker.command[2])
                         onClicked: root.goBack()
                     }
                     Action {
@@ -391,12 +636,66 @@ Panel {
                         }
                     }
                 }
+                Rectangle {
+                    Layout.fillWidth: true
+                    visible: root.page === "favourites"
+                    implicitHeight: verdictContent.implicitHeight + Style.space(20)
+                    radius: Style.space(6)
+                    color: Qt.alpha(root.ink, .08)
+                    ColumnLayout {
+                        id: verdictContent
+                        anchors.fill: parent
+                        anchors.margins: Style.space(10)
+                        spacing: Style.space(3)
+                        Copy {
+                            Layout.fillWidth: true
+                            text: root.verdict.headline
+                            font.pixelSize: Style.font.subtitle
+                            font.bold: true
+                        }
+                        Copy {
+                            Layout.fillWidth: true
+                            visible: !!text
+                            text: root.verdict.detail
+                            font.pixelSize: Style.font.caption
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            visible: root.connectivity === "none" && !!root.dataModel.regionalOutageLinks?.length
+                            Layout.topMargin: Style.space(5)
+                            spacing: Style.space(5)
+
+                            Copy {
+                                Layout.fillWidth: true
+                                text: "Regional outage reports · "
+                                    + (root.dataModel.country === "global" ? "Worldwide" : root.countryLabel)
+                                font.bold: true
+                            }
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: Style.space(5)
+                                Repeater {
+                                    model: root.connectivity === "none" ? root.dataModel.regionalOutageLinks || [] : []
+                                    delegate: ExternalAction {
+                                        required property var modelData
+                                        destination: modelData.name
+                                        destinationUrl: modelData.url
+                                        serviceName: root.dataModel.country === "global" ? "" : root.countryLabel
+                                    }
+                                }
+                            }
+                            Copy {
+                                Layout.fillWidth: true
+                                text: "If these pages won’t open here, check from a phone using mobile data."
+                                font.pixelSize: Style.font.caption
+                            }
+                        }
+                    }
+                }
                 Copy {
                     Layout.fillWidth: true
-                    visible: !!root.errorMessage || (!root.addingCustom && !root.pickingCountry && !root.confirmingRemoval)
-                    text: root.errorMessage || (root.dataModel.attempt
-                        ? "Last refresh attempt " + root.timeOfDay(root.dataModel.attempt)
-                        : "Awaiting first check")
+                    visible: !!root.errorMessage && !root.showingStatusKey
+                    text: root.errorMessage
                     font.pixelSize: Style.font.caption
                 }
                 Copy {
@@ -405,12 +704,33 @@ Panel {
                     text: root.feedFailureText(root.dataModel.failedBatchSize)
                     font.pixelSize: Style.font.caption
                 }
-                Copy {
+                RowLayout {
                     Layout.fillWidth: true
                     visible: root.page === "favourites" && !!root.alertMuteText
-                    text: root.alertMuteText
-                    font.bold: true
-                    font.pixelSize: Style.font.caption
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        spacing: Style.space(2)
+                        Copy {
+                            Layout.fillWidth: true
+                            text: root.alertMuteText
+                            font.bold: true
+                            font.pixelSize: Style.font.caption
+                        }
+                        Copy {
+                            Layout.fillWidth: true
+                            visible: root.alertsPaused && root.quietUntil > 0
+                            text: visible ? "Quiet hours still apply until " + root.shortTime(root.quietUntil) : ""
+                            font.pixelSize: Style.font.caption
+                        }
+                    }
+                    Action {
+                        visible: root.alertsPaused
+                        enabled: !worker.running
+                        text: "Resume"
+                        Accessible.name: "Resume paused Canary alerts"
+                        onClicked: root.run(["snooze", "false"])
+                    }
                 }
 
                 ColumnLayout {
@@ -474,8 +794,104 @@ Panel {
                     Item { Layout.fillHeight: true; visible: !countryResults.visible }
                 }
 
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    visible: root.pickingComponents
+                    spacing: Style.space(8)
+
+                    Copy {
+                        Layout.fillWidth: true
+                        text: "Alert components · " + (root.componentService?.name || "")
+                        font.bold: true
+                    }
+                    Copy {
+                        Layout.fillWidth: true
+                        text: "Choose which components can send notifications. Incidents with no listed components still send alerts. The panel still shows all incidents."
+                    }
+                    Copy {
+                        Layout.fillWidth: true
+                        visible: !!root.componentService && !root.componentService.alert
+                        text: "Alerts are off for this service. Enable alerts on its card to use this filter."
+                    }
+                    Copy {
+                        Layout.fillWidth: true
+                        visible: !root.componentChoices?.length
+                        text: worker.running && worker.command[2] === "components" ? "Loading components…"
+                            : root.componentChoices ? "This provider lists no components."
+                            : "Could not load the component list."
+                    }
+                    Action {
+                        visible: !root.componentChoices && !worker.running
+                        text: "Retry"
+                        onClicked: root.run(["components", root.componentServiceId])
+                    }
+                    Field {
+                        visible: !!root.componentChoices?.length
+                        placeholderText: "Search components"
+                        Accessible.name: "Search components"
+                        text: root.componentQuery
+                        onTextEdited: {
+                            root.componentQuery = text
+                            componentList.positionViewAtBeginning()
+                        }
+                    }
+                    ListView {
+                        id: componentList
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        visible: count > 0
+                        clip: true
+                        model: root.pickingComponents ? (root.componentChoices || []).filter(
+                            component => root.searchText(component.name).includes(root.searchText(root.componentQuery.trim()))) : []
+                        boundsBehavior: Flickable.StopAtBounds
+                        Controls.ScrollBar.vertical: Controls.ScrollBar {}
+                        delegate: Toggle {
+                            required property var modelData
+                            width: componentList.width - Style.space(12)
+                            label: modelData.name
+                            foreground: root.ink
+                            fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+                            enabled: !worker.running
+                            checked: root.selectedComponents.includes(modelData.id)
+                            Accessible.role: Accessible.CheckBox
+                            Accessible.name: label
+                            Accessible.checkable: true
+                            Accessible.checked: checked
+                            Accessible.onPressAction: if (enabled) clicked()
+                            onClicked: root.selectedComponents = checked
+                                ? root.selectedComponents.filter(key => key !== modelData.id)
+                                : root.selectedComponents.concat(modelData.id)
+                        }
+                    }
+                    Copy {
+                        visible: !!root.componentChoices?.length && componentList.count === 0
+                        text: "No matching components."
+                    }
+                    Item { Layout.fillHeight: true; visible: !componentList.visible }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Copy {
+                            Layout.fillWidth: true
+                            text: root.selectedComponents.length ? root.selectedComponents.length + " selected"
+                                : "All components"
+                        }
+                        Action {
+                            visible: root.selectedComponents.length > 0
+                            enabled: !worker.running
+                            text: "Use all components"
+                            onClicked: root.selectedComponents = []
+                        }
+                        Action {
+                            text: "Save alert filter"
+                            enabled: !worker.running && !!root.componentService
+                            onClicked: root.run(["alert-components", root.componentServiceId].concat(root.selectedComponents))
+                        }
+                    }
+                }
+
                 Controls.ScrollView {
-                    visible: !root.pickingCountry
+                    visible: !root.pickingCountry && !root.pickingComponents
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     contentWidth: availableWidth
@@ -483,6 +899,53 @@ Panel {
                     ColumnLayout {
                         width: parent.width
                         spacing: Style.space(8)
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            visible: root.showingStatusKey
+                            spacing: Style.space(12)
+                            Repeater {
+                                model: root.showingStatusKey ? [
+                                    {level: "neutral", title: "Outline · no outage verdict",
+                                     help: "No services are selected for alerts, or only public notice feeds were checked."},
+                                    {level: "green", title: "Solid green · no active incidents reported",
+                                     help: "The selected status feeds were checked recently."},
+                                    {level: "amber", affectedCount: 1, title: "1 or ! · one service affected",
+                                     help: "One alert-enabled service is reporting an active incident."},
+                                    {level: "red", affectedCount: 3, title: "Count or !! · multiple services affected",
+                                     help: "Two or more alert-enabled services are reporting active incidents."},
+                                    {level: "unknown", title: "? · status unavailable",
+                                     help: "At least one selected feed could not be checked or its status is stale."},
+                                    {level: "neutral", stale: true, title: "Hollow ring · awaiting confirmation",
+                                     help: "There is a cached incident Canary cannot currently confirm. A ring can also appear beside a badge."}
+                                ] : []
+                                delegate: RowLayout {
+                                    id: keyRow
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    spacing: Style.space(12)
+                                    CanaryMark {
+                                        Layout.preferredWidth: Style.space(24)
+                                        Layout.preferredHeight: Style.space(24)
+                                        indicator: keyRow.modelData
+                                        foreground: root.ink
+                                        surfaceColor: Commons.Color.popups.background
+                                        baseColor: Commons.Color.background
+                                    }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        spacing: Style.space(2)
+                                        Copy { Layout.fillWidth: true; text: keyRow.modelData.title; font.bold: true }
+                                        Copy { Layout.fillWidth: true; text: keyRow.modelData.help; font.pixelSize: Style.font.caption }
+                                    }
+                                }
+                            }
+                            Copy {
+                                Layout.fillWidth: true
+                                text: "Hover over the bird for the exact count and service names."
+                                font.pixelSize: Style.font.caption
+                            }
+                        }
                         RowLayout {
                             Layout.fillWidth: true
                             visible: root.backgroundNeeded && (root.page === "favourites" || root.directory)
@@ -495,33 +958,28 @@ Panel {
                             Action {
                                 text: "Turn on background checks"
                                 enabled: !worker.running
-                                onClicked: root.run(["background", "true"])
+                                onClicked: root.run(["background", "true", root.pollNetwork])
                             }
                         }
                         ColumnLayout {
                             Layout.fillWidth: true
                             visible: root.settings
-                            Action {
-                                text: "Show all services on main panel · " + (root.dataModel.showAll ? "On" : "Off")
-                                enabled: !worker.running
-                                onClicked: root.run(["showAll", String(!root.dataModel.showAll)])
+                            Copy { text: "Checking"; font.bold: true }
+                            SettingSwitch {
+                                preference: "background"
+                                label: "Background checks"
+                                description: "Check every five minutes while the Omarchy bar is running."
                             }
-                            Action {
-                                text: "Background checks · " + (root.dataModel.background ? "On" : "Off")
-                                enabled: !worker.running
-                                onClicked: root.run(["background", String(!root.dataModel.background)])
+                            SettingSwitch {
+                                preference: "probe"
+                                label: "Extra connection check"
+                                description: "Check internet reachability using Google and Cloudflare."
                             }
-                            Copy { Layout.fillWidth: true; text: "Checks every five minutes while the Omarchy bar is running." }
-                            Action {
-                                text: "Local connection check · " + (root.dataModel.probe ? "On" : "Off")
-                                enabled: !worker.running
-                                onClicked: root.run(["probe", String(!root.dataModel.probe)])
-                            }
-                            Copy { Layout.fillWidth: true; text: "Tests reachability from this PC using Google and Cloudflare." }
-                            Action {
-                                text: "Quiet hours (10 pm–8 am) · " + (root.dataModel.quiet ? "On" : "Off")
-                                enabled: !worker.running
-                                onClicked: root.run(["quiet", String(!root.dataModel.quiet)])
+                            Copy { text: "Alerts"; font.bold: true }
+                            SettingSwitch {
+                                preference: "quiet"
+                                label: "Quiet hours"
+                                description: "Pause alerts from 10 pm to 8 am local time, then summarise overnight incidents."
                             }
                             Action {
                                 text: root.alertsPaused ? "Resume alerts" : "Pause alerts for one hour"
@@ -537,6 +995,20 @@ Panel {
                                 }
                             }
                             Copy { visible: root.testAlertSent; text: "Test alert sent." }
+                            Copy { text: "Display"; font.bold: true }
+                            SettingSwitch {
+                                preference: "showAll"
+                                label: "Show all services on main panel"
+                                description: "Include the country directory alongside your favourites."
+                            }
+                            Action {
+                                text: previewTimer.running ? "End bar preview" : "Preview bar states"
+                                onClicked: {
+                                    if (previewTimer.running) previewTimer.stop()
+                                    else root.previewColours()
+                                }
+                            }
+                            Copy { text: "About"; font.bold: true }
                             RowLayout {
                                 Layout.fillWidth: true
                                 Action {
@@ -548,10 +1020,10 @@ Panel {
                                         root.run(["check-update"])
                                     }
                                 }
-                                Action {
+                                ExternalAction {
                                     visible: !!root.updateResult?.releaseUrl
-                                    text: "View release"
-                                    onClicked: Qt.openUrlExternally(root.updateResult.releaseUrl)
+                                    destination: "View release"
+                                    destinationUrl: root.updateResult?.releaseUrl || ""
                                 }
                             }
                             Copy {
@@ -569,22 +1041,8 @@ Panel {
                                     return "Installed v" + result.installedVersion + ". Latest public release is v" + result.latestVersion + "."
                                 }
                             }
-                            Action {
-                                text: previewTimer.running ? "End colour preview" : "Preview bar colours"
-                                onClicked: {
-                                    if (previewTimer.running) previewTimer.stop()
-                                    else root.previewColours()
-                                }
-                            }
                         }
 
-                        Copy {
-                            Layout.fillWidth: true
-                            visible: root.page === "favourites"
-                            text: root.dataModel.probe
-                                  ? (root.dataModel.connection === "reachable" ? "Your connection · Internet reachable" : "Your connection · Reachability unverified")
-                                  : "Your connection · Check off"
-                        }
                         ColumnLayout {
                             Layout.fillWidth: true
                             visible: root.directory
@@ -697,7 +1155,36 @@ Panel {
                             Copy {
                                 Layout.fillWidth: true
                                 visible: !root.addedService
-                                text: "Paste the provider’s public status page or outage checker."
+                                text: root.dataModel.suggestedFeeds?.length
+                                    ? "Choose a suggestion or paste a provider’s public status page or outage checker."
+                                    : "Paste the provider’s public status page or outage checker."
+                            }
+                            Copy {
+                                visible: !root.addedService && !!root.dataModel.suggestedFeeds?.length
+                                text: "Suggested feeds"
+                                font.bold: true
+                            }
+                            GridLayout {
+                                Layout.fillWidth: true
+                                visible: !root.addedService && !!root.dataModel.suggestedFeeds?.length
+                                columns: width < Style.space(320) ? 2 : 3
+                                Repeater {
+                                    model: root.addingCustom && !root.addedService
+                                        ? root.dataModel.suggestedFeeds || [] : []
+                                    delegate: Action {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        text: modelData.name
+                                        Accessible.name: "Fill in the status page for " + modelData.name
+                                        enabled: !worker.running
+                                        onClicked: {
+                                            serviceName.text = modelData.name
+                                            serviceUrl.text = modelData.url
+                                            root.errorMessage = ""
+                                            saveService.forceActiveFocus()
+                                        }
+                                    }
+                                }
                             }
                             Field {
                                 id: serviceName
@@ -773,12 +1260,59 @@ Panel {
 
                         Copy {
                             visible: root.page === "favourites" && root.affectedServices.length > 0
-                            text: "Affected now"
+                            text: "Affected now (" + root.affectedServices.length + ")"
                             font.bold: true
                         }
                         Repeater {
                             model: root.page === "favourites" ? root.affectedServices : []
                             delegate: serviceCard
+                        }
+                        Copy {
+                            visible: root.page === "favourites" && root.lastKnownServices.length > 0
+                            text: "Last known incidents"
+                            font.bold: true
+                        }
+                        Repeater {
+                            model: root.page === "favourites" ? root.lastKnownServices : []
+                            delegate: serviceCard
+                        }
+                        Copy {
+                            visible: root.page === "favourites" && root.upcomingMaintenance.length > 0
+                            text: "Upcoming maintenance"
+                            font.bold: true
+                        }
+                        Repeater {
+                            model: root.page !== "favourites" ? [] : root.maintenanceExpanded
+                                ? root.upcomingMaintenance : root.upcomingMaintenance.slice(0, 1)
+                            delegate: RowLayout {
+                                id: maintenance
+                                required property var modelData
+                                Layout.fillWidth: true
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    Copy {
+                                        Layout.fillWidth: true
+                                        text: maintenance.modelData.name + " · " + maintenance.modelData.title
+                                    }
+                                    Copy {
+                                        Layout.fillWidth: true
+                                        font.pixelSize: Style.font.caption
+                                        text: root.maintenanceTime(maintenance.modelData.start, maintenance.modelData.end)
+                                            + (maintenance.modelData.retryPending ? " · Last reported schedule" : "")
+                                    }
+                                }
+                                ExternalAction {
+                                    destination: "Status page"
+                                    destinationUrl: maintenance.modelData.url
+                                    serviceName: maintenance.modelData.name
+                                }
+                            }
+                        }
+                        Action {
+                            visible: root.page === "favourites" && root.upcomingMaintenance.length > 1
+                            text: root.maintenanceExpanded ? "Show less maintenance" : "Show more maintenance"
+                            onClicked: root.maintenanceExpanded = !root.maintenanceExpanded
                         }
                         Action {
                             visible: root.page === "favourites"
@@ -803,14 +1337,17 @@ Panel {
                                     Layout.minimumWidth: 0
                                     Copy { Layout.fillWidth: true; text: recovery.modelData.name; font.bold: true }
                                     Copy { Layout.fillWidth: true; text: recovery.modelData.title }
-                                    Copy {
+                                    CheckTime {
                                         Layout.fillWidth: true
-                                        font.pixelSize: Style.font.caption
-                                        text: (recovery.modelData.reported ? "Provider resolved " : "Canary saw recovery ")
-                                            + root.when(recovery.modelData.at)
+                                        prefix: recovery.modelData.reported ? "Provider resolved" : "Canary saw recovery"
+                                        timestamp: recovery.modelData.at
                                     }
                                 }
-                                Action { text: "Status page"; onClicked: Qt.openUrlExternally(recovery.modelData.url) }
+                                ExternalAction {
+                                    destination: "Status page"
+                                    destinationUrl: recovery.modelData.url
+                                    serviceName: recovery.modelData.name
+                                }
                             }
                         }
                         Copy {
@@ -819,7 +1356,7 @@ Panel {
                             font.bold: true
                         }
                         Copy {
-                            visible: (root.directory || (root.page === "favourites" && !root.affectedServices.length))
+                            visible: (root.directory || (root.page === "favourites" && !root.incidentServiceIds.length))
                                      && !root.visibleServices.length
                             text: root.directory ? "No matching services" : "Use Add a service to choose favourites."
                         }
@@ -833,7 +1370,11 @@ Panel {
                                 id: card
                                 required property var modelData
                                 readonly property bool affected: root.page === "favourites"
-                                    && root.affectedServiceIds.includes(modelData.id)
+                                    && (modelData.alert || modelData.favourite)
+                                    && !!modelData.active && root.hasCurrentStatus(modelData, root.nowSeconds)
+                                readonly property bool lastKnown: root.page === "favourites"
+                                    && (modelData.alert || modelData.favourite)
+                                    && !!modelData.cachedActive && !root.hasCurrentStatus(modelData, root.nowSeconds)
                                 readonly property var incidents: affected
                                     ? modelData.details.filter(entry => entry.current) : modelData.details
                                 Layout.fillWidth: true
@@ -856,22 +1397,41 @@ Panel {
                                             font.pixelSize: Style.font.caption
                                             font.bold: true
                                         }
-                                        Copy { Layout.fillWidth: true; text: card.modelData.checked && root.nowSeconds - card.modelData.checked > 900
-                                                  ? "Status unknown · last check is stale" : card.modelData.status
-                                            font.pixelSize: Style.font.caption }
                                         Copy {
                                             Layout.fillWidth: true
-                                            visible: card.incidents.length > 0
-                                            text: card.incidents.map(entry =>
-                                                entry.title + (!card.affected && entry.active && entry.confirmed
-                                                    ? " · Last reported " + root.when(entry.confirmed) : "")).join("\n")
+                                            text: root.incidentCardStatus(card.modelData, root.nowSeconds, card.lastKnown)
                                             font.pixelSize: Style.font.caption
                                         }
                                         Copy {
                                             Layout.fillWidth: true
-                                            visible: card.affected
-                                            text: card.affected ? "Last checked " + root.timeOfDay(card.modelData.checked) : ""
+                                            visible: card.affected && !card.modelData.alert
+                                            text: "Alerts off for this service"
                                             font.pixelSize: Style.font.caption
+                                        }
+                                        Repeater {
+                                            model: card.incidents
+                                            delegate: ColumnLayout {
+                                                id: incidentLine
+                                                required property var modelData
+                                                Layout.fillWidth: true
+                                                spacing: 0
+                                                Copy {
+                                                    Layout.fillWidth: true
+                                                    text: incidentLine.modelData.title
+                                                    font.pixelSize: Style.font.caption
+                                                }
+                                                CheckTime {
+                                                    Layout.fillWidth: true
+                                                    prefix: "Last reported"
+                                                    timestamp: !card.affected && incidentLine.modelData.active
+                                                        ? incidentLine.modelData.confirmed || 0 : 0
+                                                }
+                                            }
+                                        }
+                                        CheckTime {
+                                            Layout.fillWidth: true
+                                            prefix: "Last checked"
+                                            timestamp: card.affected ? card.modelData.checked : 0
                                         }
                                     }
                                     Action {
@@ -887,31 +1447,105 @@ Panel {
                                         enabled: !worker.running
                                         onClicked: root.run(["alert", card.modelData.id])
                                     }
-                                    Action {
+                                    ExternalAction {
                                         visible: !!card.modelData.alertHelp
-                                        text: "Provider alerts"
-                                        onClicked: Qt.openUrlExternally(card.modelData.alertHelp)
+                                        destination: "Provider alerts"
+                                        destinationUrl: card.modelData.alertHelp || ""
+                                        serviceName: card.modelData.name
+                                    }
+                                    ExternalAction {
+                                        destination: root.serviceLinkLabel(card.modelData)
+                                        destinationUrl: card.modelData.url
+                                        serviceName: card.modelData.name
                                     }
                                     Action {
-                                        text: card.affected ? "Status page" : card.modelData.kind === "feed" ? "Open"
-                                            : card.modelData.sourceLabel === "Provider support" ? "Help" : "Check"
-                                        onClicked: Qt.openUrlExternally(card.modelData.url)
-                                    }
-                                    Action {
-                                        visible: !!card.modelData.custom
-                                        text: "Remove"
-                                        Accessible.name: "Remove " + card.modelData.name
+                                        id: moreActions
+                                        visible: !!card.modelData.custom || !!card.modelData.supportsComponents
+                                        text: "⋯"
+                                        Accessible.name: "More actions for " + card.modelData.name
                                         enabled: !worker.running
-                                        onClicked: {
-                                            root.removalReturnPage = root.page
-                                            root.removingServiceId = card.modelData.id
-                                            root.errorMessage = ""
-                                            root.page = "remove"
+                                        onClicked: serviceMenu.open()
+
+                                        Controls.Menu {
+                                            id: serviceMenu
+                                            parent: moreActions
+                                            popupType: Controls.Popup.Item
+                                            x: moreActions.width - width
+                                            y: moreActions.height + Style.space(3)
+                                            modal: true
+                                            focus: true
+                                            padding: Style.space(4)
+                                            background: Rectangle {
+                                                radius: Style.space(5)
+                                                color: Commons.Color.popups.background
+                                                border.color: Qt.alpha(root.ink, .35)
+                                            }
+                                            Controls.MenuItem {
+                                                id: componentAction
+                                                visible: !!card.modelData.supportsComponents
+                                                height: visible ? implicitHeight : 0
+                                                enabled: visible && !worker.running
+                                                text: {
+                                                    const count = card.modelData.alertComponents?.length || 0
+                                                    return count ? "Alert components · " + count + " selected" : "Alert components"
+                                                }
+                                                Accessible.name: text + " for " + card.modelData.name
+                                                contentItem: Copy {
+                                                    text: componentAction.text
+                                                    verticalAlignment: Text.AlignVCenter
+                                                }
+                                                background: Rectangle {
+                                                    radius: Style.space(4)
+                                                    color: componentAction.highlighted ? Qt.alpha(root.ink, .15) : "transparent"
+                                                }
+                                                onTriggered: root.openComponents(card.modelData)
+                                            }
+                                            Controls.MenuItem {
+                                                id: removeAction
+                                                visible: !!card.modelData.custom
+                                                height: visible ? implicitHeight : 0
+                                                text: "Remove"
+                                                Accessible.name: "Remove " + card.modelData.name
+                                                enabled: !worker.running && !!card.modelData.custom
+                                                contentItem: Copy {
+                                                    text: removeAction.text
+                                                    verticalAlignment: Text.AlignVCenter
+                                                }
+                                                background: Rectangle {
+                                                    radius: Style.space(4)
+                                                    color: removeAction.highlighted ? Qt.alpha(root.ink, .15) : "transparent"
+                                                }
+                                                onTriggered: {
+                                                    root.removalReturnPage = root.page
+                                                    root.removingServiceId = card.modelData.id
+                                                    root.errorMessage = ""
+                                                    root.page = "remove"
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: root.page === "favourites"
+                    CheckTime {
+                        Layout.fillWidth: true
+                        prefix: "Last refresh attempt"
+                        timestamp: root.dataModel.attempt || 0
+                    }
+                    Copy {
+                        Layout.fillWidth: true
+                        visible: !root.dataModel.attempt
+                        text: "Awaiting first check"
+                        font.pixelSize: Style.font.caption
+                    }
+                    Action {
+                        text: "Bird status key"
+                        onClicked: root.page = "status-key"
                     }
                 }
             }
