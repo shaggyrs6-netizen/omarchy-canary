@@ -182,6 +182,84 @@ class OutageTests(unittest.TestCase):
             outages.run_refresh("poll", "offline")
             self.assertEqual(send.call_count, 2)
 
+    def test_digest_is_restored_on_notification_launch_error(self):
+        now = dt.datetime(2026, 12, 4, 9).timestamp()
+        digest = {"until": now - 3600, "services": {"github": {"started": 1, "resolved": 0}}}
+        with tempfile.TemporaryDirectory() as folder, patch.object(outages, "STATE", Path(folder)), \
+                patch.object(outages, "send_notification", side_effect=[OSError(), 19]) as send, \
+                patch.object(outages, "diagnostic"):
+            outages.save({"quiet": True, "alerts": ["github"], "quietDigest": digest})
+            outages.send_quiet_digest(now)
+            self.assertEqual(outages.read_state()["quietDigest"], digest)
+            outages.send_quiet_digest(now + 300)
+            self.assertNotIn("quietDigest", outages.read_state())
+            self.assertEqual(send.call_count, 2)
+
+    def test_missing_maintenance_retries_after_a_day_or_address_change(self):
+        source = outages.SOURCES["github"]
+        with patch.object(outages, "fetch", side_effect=HTTPError(source[2], 404, "Missing", {}, None)):
+            self.assertIs(self.read_maintenance(source), outages.NO_MAINTENANCE_ENDPOINT)
+        custom = ("Example", "custom-statuspage", source[2], source[3])
+        with patch.object(outages, "fetch_custom_feed", side_effect=outages.FeedNotFound()):
+            self.assertIs(self.read_maintenance(custom), outages.NO_MAINTENANCE_ENDPOINT)
+        state = {"alerts": ["github"], "favourites": []}
+        with patch.object(outages, "read_maintenance", return_value=outages.NO_MAINTENANCE_ENDPOINT) as read, \
+                patch.object(outages, "read_source", return_value=FeedResult([])), \
+                patch.object(outages.time, "time", return_value=10000) as clock:
+            outages.refresh(state, False, selected_only=True)
+            entry = state["maintenance"]["github"]
+            self.assertTrue(outages.maintenance_due(entry, "changed", 10001, False))
+            clock.return_value += 86399
+            outages.refresh(state, True, selected_only=True)
+            self.assertEqual(read.call_count, 1)
+            clock.return_value += 6
+            read.return_value = []
+            outages.refresh(state, True, selected_only=True)
+            self.assertEqual(read.call_count, 2)
+            self.assertNotIn("missingFeed", entry)
+
+    def test_component_warning_tracks_available_incident_labels(self):
+        events = []
+        state = {"sources": {"github": {"checked": time.time(), "events": events}}}
+        def warning():
+            return next(row for row in outages.view(state)["rows"] if row["id"] == "github")["noComponentLabels"]
+        self.assertFalse(warning())
+        events.append(outages.incident("a", "Test", "active"))
+        self.assertTrue(warning())
+        events[0]["componentIds"] = ["actions"]
+        self.assertFalse(warning())
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js runs the dashboard JavaScript")
+    def test_coverage_and_directory_filters(self):
+        dashboard = Path(outages.__file__).with_name("Dashboard.qml").read_text()
+        start = dashboard.index("    function coverageFor")
+        script = dashboard[start:dashboard.index("    function hasCurrentStatus", start)]
+        script += dashboard[dashboard.index("    function searchText"):dashboard.index("    function goBack")]
+        body = dashboard.split("readonly property var visibleServices: {", 1)[1].split("\n    }", 1)[0]
+        script += "function visible() {" + body + "}\n" + r"""
+const assert = require("node:assert/strict");
+const settings=false, showingStatusKey=false, pickingCountry=false, addingCustom=false,
+      confirmingRemoval=false, pickingComponents=false, directory=true;
+const dataModel={rows:[
+    {kind:"feed", name:"GitHub", alert:true, favourite:true, inDirectory:true},
+    {kind:"link", name:"Example", aliases:["ISP"], category:"Internet", favourite:true, inDirectory:true},
+    {kind:"feed", name:"Notices", noticeOnly:true, inDirectory:true},
+    {kind:"feed", name:"Elsewhere", alert:true, inDirectory:false}
+]};
+let serviceKind="", query="", serviceCategory="";
+assert.deepEqual(coverageFor(dataModel.rows), {alerts:2, favourites:2, manual:1});
+assert.equal(visible().length, 3);
+serviceKind="feed";
+assert.deepEqual(visible().map(row=>row.name), ["GitHub","Notices"]);
+serviceKind="link";
+serviceCategory="Internet";
+query="isp";
+assert.deepEqual(visible().map(row=>row.name), ["Example"]);
+serviceKind="feed";
+assert.equal(visible().length, 0);
+"""
+        subprocess.run(["node", "-e", script], check=True, timeout=5)
+
     def test_skips_morning_digest_after_opt_out_or_new_quiet_window(self):
         morning = dt.datetime(2026, 12, 4, 8).timestamp()
         initial = {"quiet": True, "background": True, "alerts": ["github"],
@@ -580,19 +658,70 @@ console.log(JSON.stringify([
             notify.assert_not_called()
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is needed to run the actual QML JavaScript")
-    def test_networkmanager_qml_uses_direct_connectivity_and_tolerates_unavailable_state(self):
+    def test_connectivity_events_schedule_refresh_and_rechecks_are_bounded(self):
         dashboard = Path(outages.__file__).with_name("Dashboard.qml").read_text()
-        start = dashboard.index("    function readConnectivity")
-        function = dashboard[start:dashboard.index("    Timer {", start)]
-        script = function + r"""
-const readings = [[0, "none\n"], [0, "portal\n"], [0, "limited\n"], [0, "full\n"],
-                  [0, "unknown\n"], [0, ""], [124, "full\n"], [1, ""], [0, "connected:full\n"]];
-console.log(JSON.stringify(readings.map(([code, output]) => readConnectivity(code, output))));
+        self.assertIn("connectivityName(Networking.connectivity)", dashboard)
+        self.assertNotIn('interval: 3000\n', dashboard)
+        start = dashboard.index("    function connectivityName")
+        functions = dashboard[start:dashboard.index("    function verdictFor", start)]
+        change = dashboard.split("    onConnectivityChanged: {\n", 1)[1].split("\n    }", 1)[0]
+        script = functions + "function connectivityChanged() {\n" + change + "\n}\n" + r"""
+const assert = require("node:assert/strict");
+const NetworkConnectivity = {Unknown: 0, None: 1, Portal: 2, Limited: 3, Full: 4};
+assert.deepEqual([0, 1, 2, 3, 4].map(connectivityName), ["unknown", "none", "portal", "limited", "full"]);
+assert.equal(readConnectivityCheck(0, "u 4\n"), "full");
+assert.equal(readConnectivityCheck(0, "u 1"), "none");
+assert.equal(readConnectivityCheck(0, "u 42"), "unknown");
+assert.equal(readConnectivityCheck(1, "u 4"), "unknown");
+
+let connectivity = "unknown", failedFeedBatch = 0, recheckedBatch = 0;
+let recheckStarted = 0, recheckResult = "unknown", sawConnectionLoss = false, opened = false;
+let now = 2000, reconnects = 0, pending = false;
+Date.now = () => now * 1000;
+const dataModel = {background: true};
+const reconnectTimer = {restart() { pending = true; reconnects++; }, stop() { pending = false; }};
+const connectivityCheck = {running: false};
+const root = {recheckConnectivity};
+const Qt = {callLater(fn) { fn(); }};
+connectivity = "full";
+connectivityChanged();
+assert.equal(reconnects, 0);
+connectivity = "none";
+connectivityChanged();
+connectivity = "full";
+connectivityChanged();
+assert.equal(reconnects, 1);
+assert.equal(pending, true);
+connectivity = "limited";
+connectivityChanged();
+assert.equal(pending, false);
+dataModel.background = false;
+connectivity = "full";
+connectivityChanged();
+assert.equal(reconnects, 1);
+
+failedFeedBatch = now;
+recheckConnectivity();
+assert.equal(connectivityCheck.running, false);
+opened = true;
+recheckConnectivity();
+assert.equal(recheckedBatch, now);
+assert.equal(recheckResult, "checking");
+assert.equal(connectivityCheck.running, true);
+connectivityCheck.running = false;
+recheckResult = "unknown";
+now++;
+recheckConnectivity();
+assert.equal(connectivityCheck.running, false);
+failedFeedBatch = now;
+recheckConnectivity();
+assert.equal(connectivityCheck.running, false);
+now += 60;
+recheckConnectivity();
+assert.equal(recheckedBatch, failedFeedBatch);
+assert.equal(connectivityCheck.running, true);
 """
-        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True, timeout=5)
-        self.assertEqual(json.loads(result.stdout), [
-            "none", "portal", "limited", "full", "unknown", "unknown", "unknown", "unknown", "unknown",
-        ])
+        subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True, timeout=5)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is needed to run the actual QML JavaScript")
     def test_panel_verdict_and_relative_times_preserve_uncertainty(self):
@@ -636,6 +765,30 @@ for (const [reason, label] of [
 const failedFeed = {...github, healthKnown: false, cachedActive: true};
 assert.equal(verdictFor({...model, rows: [failedFeed]}, "full", now).headline,
              "Current status unavailable for 1 watched service");
+const failedBatch = {...model, rows: [failedFeed, {...failedFeed, name: "Slack"}],
+                     allFeedsFailed: true, failedBatchSize: 2, failedBatchAt: now - 5};
+assert.equal(verdictFor(failedBatch, "full", now, "checking").detail, "Checking internet access");
+assert.equal(verdictFor(failedBatch, "full", now).detail, "Internet reachability unverified");
+assert.equal(verdictFor(failedBatch, "full", now, "unknown").detail, "Internet reachability unverified");
+assert.equal(verdictFor(failedBatch, "full", now, "full").detail, "Internet reachable");
+assert.equal(verdictFor(failedBatch, "full", now, "limited").headline, "Internet connectivity is limited");
+assert.equal(verdictFor(failedBatch, "full", now, "none").headline, "Internet connection unavailable");
+assert.equal(verdictFor(failedBatch, "none", now, "checking").headline, "Internet connection unavailable");
+assert.equal(verdictFor({...failedBatch, failedBatchSize: 1}, "full", now).detail, "Internet reachable");
+assert.equal(verdictFor({...failedBatch, failedBatchAt: now - 901}, "full", now).detail, "Internet reachable");
+assert.equal(failedFeedBatchAt({...failedBatch, failedBatchAt: undefined}), model.attempt);
+for (const connectionReason of ["dns", "route", "tls"]) {
+    const single = {...failedBatch, rows: [failedFeed], failedBatchSize: 1, probe: true,
+                    connection: "unverified", connectionReason, connectionChecked: failedBatch.failedBatchAt};
+    assert.equal(failedFeedBatchAt(single), single.failedBatchAt);
+    assert.equal(verdictFor(single, "full", now, "checking").detail, "Checking internet access");
+    assert.equal(verdictFor(single, "full", now, "unknown").detail, "Internet reachability unverified");
+    assert.equal(verdictFor(single, "full", now, "none").headline, "Internet connection unavailable");
+    assert.equal(verdictFor(single, "full", now, "full").detail, "Internet reachable");
+    assert.equal(failedFeedBatchAt({...single, connectionChecked: now - 100}), 0);
+    assert.equal(failedFeedBatchAt({...single, probe: false}), 0);
+    assert.equal(failedFeedBatchAt({...single, connectionReason: ""}), 0);
+}
 const staleFeed = {...github, checked: now - 901};
 assert.equal(verdictFor({...model, rows: [staleFeed]}, "full", now).headline,
              "Current status unavailable for 1 watched service");
@@ -777,6 +930,7 @@ assert.doesNotMatch(serviceIndicator([subscribed, cached, unselected], now).deta
                     clock.return_value = now + i * outages.POLL_INTERVAL
                     state = outages.run_refresh("poll")
                     self.assertEqual(state["failedBatchSize"], len(selected))
+                    self.assertEqual(outages.view(state)["failedBatchAt"], clock.return_value)
                     for source in state["sources"].values():
                         self.assertEqual(source["failures"], i + 1)
                         self.assertEqual(source["backoffFailures"], 0)
@@ -787,7 +941,25 @@ assert.doesNotMatch(serviceIndicator([subscribed, cached, unselected], now).deta
                 state = outages.run_refresh("poll")
                 self.assertEqual(read.call_count, len(selected))
                 self.assertEqual(state["failedBatchSize"], 0)
+                self.assertEqual(outages.view(state)["failedBatchAt"], 0)
                 self.assertTrue(all(source["failures"] == 0 for source in state["sources"].values()))
+
+    def test_probe_only_refresh_keeps_the_identity_of_the_failed_feed_batch(self):
+        now = 2000
+        state = {
+            "favourites": ["github", "slack"], "probe": True,
+            "attempt": now - 300, "allFeedsFailed": True,
+            "failedBatchSize": 2, "failedBatchAt": now - 300,
+            "sources": {key: {"retry": now + 300} for key in ("github", "slack")},
+        }
+        with patch.object(outages.time, "time", return_value=now), \
+                patch.object(outages, "probe", return_value=False), \
+                patch.object(outages, "read_source") as read, \
+                patch.object(outages, "read_maintenance", return_value=[]):
+            outages.refresh(state, False, selected_only=True)
+        read.assert_not_called()
+        self.assertEqual(state["attempt"], now)
+        self.assertEqual(outages.view(state)["failedBatchAt"], now - 300)
 
     def test_poll_retry_slack_preserves_individual_backoff_and_batch_count(self):
         catalog = {key: outages.SOURCES[key] for key in ("github", "slack")}
@@ -1224,6 +1396,42 @@ outages.main(["refresh"])
         self.assertTrue(message.endswith("\n+4 more updates"))
         self.assertEqual(len(actions), 3)
         self.assertEqual(actions[-1]["argv"], ["omarchy-shell", "shaggyrs6.service-outages", "show"])
+
+    def test_group_recovery_tracks_other_incidents_across_replacement_ids(self):
+        now = time.time()
+        key = "github"
+        events = [outages.incident(str(n), f"Incident {n}", "active", 1) for n in range(3)]
+        replies = [events, [dict(events[0], state="resolved"), *events[1:]],
+                   [dict(events[1], state="resolved")], [dict(events[2], state="resolved")]]
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.multiple(outages, STATE=Path(folder), SOURCES={key: outages.SOURCES[key]}), \
+                patch.object(outages, "notification_session", return_value=["bus", ":1.10"]), \
+                patch.object(outages, "read_source", side_effect=[FeedResult(rows) for rows in replies]), \
+                patch.object(outages, "send_notification", side_effect=[14, 15, 16, 17]) as send, \
+                patch.object(outages.time, "time", side_effect=lambda: now):
+            outages.save({"alerts": [key], "sources": {key: {"checked": now - 60}}})
+            for _ in replies:
+                now += 8
+                state = outages.run_refresh("refresh")
+        self.assertEqual([call.kwargs["replace"] for call in send.call_args_list], [0, 14, 15, 16])
+        first, second, last = send.call_args_list[1:]
+        self.assertIn("2 other incidents still active", first.args[1])
+        self.assertEqual(first.args[2][-1]["label"], "Open Canary")
+        self.assertIn("1 awaiting confirmation", second.args[1])
+        self.assertNotIn("still active", second.args[1])
+        self.assertEqual(last.args[1], "Incident 2")
+        self.assertEqual(state["notificationRefs"], {})
+
+    def test_group_counts_only_subscribed_incidents_and_flags_failed_sources(self):
+        now = time.time()
+        state = {"alerts": ["github", "slack"], "sources": {}}
+        refs = {}
+        for key in ("github", "slack", "discord"):
+            state["sources"][key] = {"checked": now, "failures": int(key == "slack"),
+                                     "events": [outages.incident(key, key, "active")]}
+            refs[json.dumps([outages.SOURCES[key][3], key])] = 42
+        self.assertEqual(sorted(outages.grouped_incidents(state, refs, 42, []).values()), [False, True])
+        self.assertEqual(outages.grouped_incidents(state, refs, 43, []), {})
 
     def test_incident_notifications_replace_ids_and_persist_across_refreshes(self):
         key = "github"

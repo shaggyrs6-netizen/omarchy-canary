@@ -3,6 +3,7 @@ import QtQuick
 import QtQuick.Controls as Controls
 import QtQuick.Layouts
 import Quickshell.Io
+import Quickshell.Networking
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -15,8 +16,32 @@ Panel {
     property var ownerWidget
     property var dataModel: ({rows: [], connection: "unchecked"})
     property string page: "favourites"
+    property string originalGroup: ""
+    property var originalMembers: []
+    property var groupMembers: []
+    property bool confirmDelete: false
+    property string detailService: ""
+    property string detailReturn: "favourites"
+    property var timeline: []
+    property string qrSource: ""
+    property string qrUrl: ""
+    property var importPreview: null
+    property string exportedPath: ""
+    property string candidate: ""
+    property string candidateName: ""
+    property string feedback: ""
+    onPageChanged: {
+        feedback = ""
+        if (page !== "transfer") importPreview = null
+        if (page !== "custom") candidate = ""
+        if (page !== "history") timeline = []
+        if (page !== "qr") qrSource = ""
+        if (mainScroll && mainScroll.contentItem) mainScroll.contentItem.contentY = 0
+    }
     property string query: ""
     property string serviceCategory: ""
+    property string serviceKind: ""
+    readonly property var coverage: coverageFor(dataModel.rows)
     readonly property var categoryOptions: ["All categories"].concat(dataModel.categories || [])
     property string countryQuery: ""
     property bool browseCountries: false
@@ -30,8 +55,13 @@ Panel {
     property bool recoveriesExpanded: false
     property bool maintenanceExpanded: false
     property bool openPending: false
-    property string connectivity: "unknown"
-    property bool initialPollPending: true
+    readonly property string connectivity: connectivityName(Networking.connectivity)
+    readonly property real failedFeedBatch: failedFeedBatchAt(dataModel)
+    property real recheckedBatch: 0
+    property real recheckStarted: 0
+    property string recheckResult: "unknown"
+    onFailedFeedBatchChanged: Qt.callLater(root.recheckConnectivity)
+    onOpenedChanged: if (opened) Qt.callLater(root.recheckConnectivity)
     readonly property string pollNetwork: {
         if (connectivity === "none" || connectivity === "portal")
             return "offline"
@@ -41,7 +71,14 @@ Panel {
     property bool sawConnectionLoss: false
     onConnectivityChanged: {
         if (connectivity === "full") {
-            if (sawConnectionLoss && dataModel.background) reconnectTimer.restart()
+            if (sawConnectionLoss) {
+                if (failedFeedBatch) {
+                    recheckedBatch = failedFeedBatch
+                    recheckResult = "full"
+                }
+                if (dataModel.background) reconnectTimer.restart()
+            }
+            Qt.callLater(root.recheckConnectivity)
             sawConnectionLoss = false
         } else {
             reconnectTimer.stop()
@@ -66,7 +103,7 @@ Panel {
     readonly property string countryLabel: (dataModel.countries || {})[dataModel.country] || "United States"
     readonly property bool searchingCountries: countryQuery.trim().length > 0
     readonly property bool alertsPaused: dataModel.snoozeUntil > nowSeconds
-    readonly property real quietUntil: dataModel.quiet ? quietHoursEnd(nowSeconds) : 0
+    readonly property real quietUntil: dataModel.quiet ? quietHoursEnd(nowSeconds, dataModel.quietStart, dataModel.quietEnd) : 0
     readonly property string alertMuteText: {
         if (alertsPaused) return "Alerts paused until " + shortTime(dataModel.snoozeUntil)
         if (!dataModel.rows.some(row => row.alert)) return ""
@@ -75,7 +112,8 @@ Panel {
     readonly property var affectedServices: incidentServices(dataModel.rows, nowSeconds, false)
     readonly property var lastKnownServices: incidentServices(dataModel.rows, nowSeconds, true)
     readonly property var incidentServiceIds: affectedServices.concat(lastKnownServices).map(row => row.id)
-    readonly property var verdict: verdictFor(dataModel, connectivity, nowSeconds)
+    readonly property var verdict: verdictFor(dataModel, connectivity, nowSeconds,
+        recheckedBatch === failedFeedBatch ? recheckResult : "unknown")
     readonly property bool backgroundNeeded: !dataModel.background && dataModel.rows.some(row => row.alert)
     readonly property var matchingCountries: {
         if (!pickingCountry) return []
@@ -91,11 +129,12 @@ Panel {
             .sort((a, b) => countries[a].localeCompare(countries[b]))
     }
     readonly property var visibleServices: {
-        if (settings || showingStatusKey || pickingCountry || addingCustom || confirmingRemoval) return []
+        if (!directory && root.page !== "favourites") return []
         if (!directory) return dataModel.rows.filter(row => (row.favourite || row.alert || (dataModel.showAll && row.inDirectory))
             && !incidentServiceIds.includes(row.id))
         const term = searchText(query.trim())
         return dataModel.rows.filter(row => row.inDirectory
+            && (!serviceKind || row.kind === serviceKind)
             && (!serviceCategory || row.category === serviceCategory) && searchText(
             [row.name, row.sourceLabel, row.status].concat(row.aliases || []).join(" ")).includes(term))
     }
@@ -133,6 +172,14 @@ Panel {
         onTriggered: {
             root.previewStep += 1
             if (root.previewStep >= 14) stop()
+        }
+    }
+
+    function coverageFor(rows) {
+        return {
+            alerts: rows.filter(row => row.kind === "feed" && row.alert).length,
+            favourites: rows.filter(row => row.favourite).length,
+            manual: rows.filter(row => row.favourite && row.kind === "link").length
         }
     }
 
@@ -236,12 +283,43 @@ Panel {
         return ""
     }
 
-    function readConnectivity(code, output) {
-        const value = output.trim()
-        return code === 0 && ["none", "portal", "limited", "full"].includes(value) ? value : "unknown"
+    function connectivityName(value) {
+        switch (value) {
+        case NetworkConnectivity.None: return "none"
+        case NetworkConnectivity.Portal: return "portal"
+        case NetworkConnectivity.Limited: return "limited"
+        case NetworkConnectivity.Full: return "full"
+        default: return "unknown"
+        }
     }
 
-    function verdictFor(model, network, now) {
+    function readConnectivityCheck(code, output) {
+        const match = /^u ([0-4])$/.exec(output.trim())
+        return code === 0 && match ? connectivityName(Number(match[1])) : "unknown"
+    }
+
+    function failedFeedBatchAt(model) {
+        if (!model.allFeedsFailed) return 0
+        const batch = model.failedBatchAt ?? model.attempt ?? 0
+        // A single provider failure is ambiguous unless both independent probes agree.
+        const corroborated = model.probe && model.connection === "unverified"
+            && model.connectionChecked === batch && ["dns", "route", "tls"].includes(model.connectionReason)
+        return model.failedBatchSize >= 2 || (model.failedBatchSize === 1 && corroborated) ? batch : 0
+    }
+
+    function recheckConnectivity() {
+        const now = Date.now() / 1000
+        if ((!opened && !dataModel.background) || connectivity !== "full"
+            || !failedFeedBatch || failedFeedBatch === recheckedBatch
+            || now - failedFeedBatch > 900 || now - recheckStarted < 60 || connectivityCheck.running)
+            return
+        recheckedBatch = failedFeedBatch
+        recheckStarted = now
+        recheckResult = "checking"
+        connectivityCheck.running = true
+    }
+
+    function verdictFor(model, network, now, recheck) {
         const watched = model.rows.filter(row => row.kind === "feed" && (row.alert || row.favourite))
         const current = watched.filter(row => hasCurrentStatus(row, now))
         const affected = current.filter(row => row.active)
@@ -260,6 +338,14 @@ Panel {
 
         const checked = model.connectionChecked ?? model.attempt
         const recentProbe = model.probe && checked && now - checked <= 900
+        const failedBatch = failedFeedBatchAt(model)
+        if (network === "full" && failedBatch && now - failedBatch <= 900) {
+            if (recheck === "checking") return {headline: service, detail: "Checking internet access"}
+            if (!recheck || recheck === "unknown")
+                return {headline: service, detail: "Internet reachability unverified"}
+            // The method returns the new reading even if the property has not yet changed.
+            network = recheck
+        }
         const reachable = network === "full" || (recentProbe && model.connection === "reachable")
         const diagnosis = recentProbe && model.connection === "unverified" ? ({
             dns: "DNS lookup failed",
@@ -288,13 +374,34 @@ Panel {
         return days + (days === 1 ? " day ago" : " days ago")
     }
 
-    function quietHoursEnd(now) {
+    function quietHoursEnd(now, start = 1320, finish = 480) {
         const end = new Date(now * 1000)
-        const hour = end.getHours()
-        if (hour >= 8 && hour < 22) return 0
-        if (hour >= 22) end.setDate(end.getDate() + 1)
-        end.setHours(8, 0, 0, 0)
+        const minute = 60 * end.getHours() + end.getMinutes()
+        if ((minute - start + 1440) % 1440 >= (finish - start + 1440) % 1440) return 0
+        if (minute >= finish) end.setDate(end.getDate() + 1)
+        end.setHours(Math.floor(finish / 60), finish % 60, 0, 0)
         return end.getTime() / 1000
+    }
+
+    function clockText(minutes) {
+        return String(Math.floor(minutes / 60)).padStart(2, "0") + ":" + String(minutes % 60).padStart(2, "0")
+    }
+
+    function editGroup(name) {
+        originalGroup = name
+        originalMembers = name ? dataModel.groups[name].slice() : []
+        groupMembers = originalMembers.slice()
+        groupName.text = name
+        confirmDelete = false
+        page = "edit-group"
+    }
+
+    function showQr(name, url) {
+        detailReturn = page
+        detailService = name
+        qrUrl = url
+        page = "qr"
+        run(["qr", url])
     }
 
     Timer {
@@ -335,7 +442,10 @@ Panel {
         return value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
     }
     function goBack() {
-        if (pickingComponents) {
+        if (page === "history" || page === "qr") page = detailReturn
+        else if (page === "transfer") page = "settings"
+        else if (page === "edit-group") page = "groups"
+        else if (pickingComponents) {
             page = componentReturnPage
             componentServiceId = ""
         } else if (confirmingRemoval) {
@@ -348,6 +458,7 @@ Panel {
         } else {
             query = ""
             serviceCategory = ""
+            serviceKind = ""
             page = "directory"
         }
         errorMessage = ""
@@ -369,10 +480,11 @@ Panel {
             return
         }
         errorMessage = ""
+        if (!checking) feedback = ""
         process.command = ["python3", helper].concat(args)
         process.running = true
     }
-    Component.onCompleted: networkStatus.running = true
+    Component.onCompleted: run(["poll", pollNetwork])
 
     component Copy: Text {
         textFormat: Text.PlainText
@@ -475,6 +587,7 @@ Panel {
     }
     component CanaryWorker: Process {
         id: process
+        environment: ({PYTHONDONTWRITEBYTECODE: "1"})
         stdout: StdioCollector { id: output; waitForEnd: true }
         stderr: StdioCollector { id: diagnostics; waitForEnd: true }
         onExited: function(code) {
@@ -504,6 +617,38 @@ Panel {
                 if (result.inputError) {
                     root.errorMessage = result.inputError
                     return
+                }
+                if (operation === "qr") {
+                    if (root.page === "qr") root.qrSource = result.qr
+                    return
+                }
+                if (operation === "history") {
+                    if (root.page === "history") root.timeline = result.history
+                    return
+                }
+                if (operation === "discover") {
+                    if (root.addingCustom && serviceUrl.text === process.command[3]) {
+                        root.candidate = result.candidate
+                        root.candidateName = result.candidateName
+                    }
+                    return
+                }
+                if (operation === "preview-import") {
+                    if (root.page === "transfer") root.importPreview = result.preview
+                    return
+                }
+                if (operation === "export") {
+                    root.exportedPath = result.exported
+                    importPath.text = result.exported
+                    return
+                }
+                if (operation === "group" && root.page === "edit-group") root.page = "groups"
+                if (operation === "schedule") root.feedback = "Quiet hours saved."
+                if (operation === "import") {
+                    root.importPreview = null
+                    root.feedback = "Settings imported."
+                    startTime.text = Qt.binding(() => root.clockText(root.dataModel.quietStart ?? 1320))
+                    endTime.text = Qt.binding(() => root.clockText(root.dataModel.quietEnd ?? 480))
                 }
                 root.nowSeconds = Date.now() / 1000
                 if ((result.revision || 0) >= (root.dataModel.revision || 0))
@@ -536,28 +681,22 @@ Panel {
             }
         }
     }
+    Process {
+        id: networkSettings
+        command: ["omarchy-shell", "omarchy.network", "open"]
+    }
     CanaryWorker { id: worker }
     CanaryWorker { id: refreshWorker }
     Process {
-        id: networkStatus
-        // Read NetworkManager's cached state directly. This is not a connectivity probe.
-        command: ["timeout", "3", "nmcli", "-t", "-f", "CONNECTIVITY", "general", "status"]
-        environment: ({LC_ALL: "C"})
+        id: connectivityCheck
+        command: ["busctl", "--system", "--timeout=8s", "--allow-interactive-authorization=no",
+                  "call", "org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager",
+                  "org.freedesktop.NetworkManager", "CheckConnectivity"]
         stdout: StdioCollector { id: connectivityOutput; waitForEnd: true }
         onExited: function(code) {
-            root.connectivity = root.readConnectivity(code, connectivityOutput.text)
-            if (root.initialPollPending) {
-                root.initialPollPending = false
-                root.run(["poll", root.pollNetwork])
-            }
+            if (root.recheckResult === "checking")
+                root.recheckResult = root.readConnectivityCheck(code, connectivityOutput.text)
         }
-    }
-    Timer {
-        interval: 3000
-        repeat: true
-        triggeredOnStart: true
-        running: root.opened || !!root.dataModel.background
-        onTriggered: networkStatus.running = true
     }
     Timer {
         id: reconnectTimer
@@ -583,6 +722,10 @@ Panel {
     IpcHandler {
         target: "shaggyrs6.service-outages"
         function status(): string { return JSON.stringify(root.dataModel) }
+        function connectionStatus(): string {
+            return JSON.stringify({connectivity: root.connectivity, verdict: root.verdict,
+                                   opened: root.opened, reconnectPending: reconnectTimer.running})
+        }
         function indicatorStatus(): string { return JSON.stringify(root.indicator) }
         function previewColours(): void { root.previewColours() }
         function stopPreview(): void { previewTimer.stop() }
@@ -616,8 +759,7 @@ Panel {
                         font.bold: true
                     }
                     Action {
-                        visible: !root.showingStatusKey && !root.addingCustom && !root.pickingCountry
-                            && !root.confirmingRemoval && !root.pickingComponents
+                        visible: root.page === "favourites" || root.directory || root.settings
                         text: refreshWorker.running ? "Checking…" : "Check now"
                         enabled: !refreshWorker.running
                         onClicked: root.run(["refresh"])
@@ -659,6 +801,18 @@ Panel {
                             text: root.verdict.detail
                             font.pixelSize: Style.font.caption
                         }
+                        Copy {
+                            Layout.fillWidth: true
+                            visible: !!text
+                            text: {
+                                const groups = root.dataModel.groups || {}
+                                const names = Object.keys(groups).filter(name =>
+                                    root.affectedServices.some(row => groups[name].includes(row.id)))
+                                return names.length ? "May affect · " + names.join(", ") : ""
+                            }
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                        }
                         ColumnLayout {
                             Layout.fillWidth: true
                             visible: root.connectivity === "none" && !!root.dataModel.regionalOutageLinks?.length
@@ -684,6 +838,22 @@ Panel {
                                     }
                                 }
                             }
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: Style.space(5)
+                                Action {
+                                    text: "Scan report on phone"
+                                    enabled: !worker.running
+                                    onClicked: root.showQr("Cloudflare Radar", root.dataModel.regionalOutageLinks[0].url)
+                                }
+                                Action {
+                                    text: "Network settings"
+                                    onClicked: {
+                                        root.close()
+                                        networkSettings.running = true
+                                    }
+                                }
+                            }
                             Copy {
                                 Layout.fillWidth: true
                                 text: "If these pages won’t open here, check from a phone using mobile data."
@@ -694,8 +864,8 @@ Panel {
                 }
                 Copy {
                     Layout.fillWidth: true
-                    visible: !!root.errorMessage && !root.showingStatusKey
-                    text: root.errorMessage
+                    visible: !!text && !root.showingStatusKey
+                    text: root.errorMessage || root.feedback
                     font.pixelSize: Style.font.caption
                 }
                 Copy {
@@ -807,7 +977,9 @@ Panel {
                     }
                     Copy {
                         Layout.fillWidth: true
-                        text: "Choose which components can send notifications. Incidents with no listed components still send alerts. The panel still shows all incidents."
+                        text: root.componentService?.noComponentLabels
+                                    ? "Recent incidents have no component labels. You’ll still get every unlabelled alert, even with a filter."
+                                    : "Choose which components can send notifications. Incidents with no listed components still send alerts. The panel still shows all incidents."
                     }
                     Copy {
                         Layout.fillWidth: true
@@ -891,6 +1063,7 @@ Panel {
                 }
 
                 Controls.ScrollView {
+                    id: mainScroll
                     visible: !root.pickingCountry && !root.pickingComponents
                     Layout.fillWidth: true
                     Layout.fillHeight: true
@@ -899,6 +1072,196 @@ Panel {
                     ColumnLayout {
                         width: parent.width
                         spacing: Style.space(8)
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            visible: root.page === "transfer"
+                            Copy { text: "Portable settings"; font.bold: true }
+                            Copy {
+                                Layout.fillWidth: true
+                                text: "Save your choices and custom addresses as a private JSON file. Incident history stays here."
+                            }
+                            Field {
+                                id: exportFolder
+                                text: "~/Downloads"
+                                Accessible.name: "Export folder"
+                            }
+                            Action {
+                                text: "Export settings"
+                                enabled: !worker.running
+                                onClicked: root.run(["export", exportFolder.text])
+                            }
+                            Copy {
+                                Layout.fillWidth: true
+                                visible: !!root.exportedPath
+                                text: "Saved to " + root.exportedPath
+                                wrapMode: Text.WrapAnywhere
+                            }
+                            Field {
+                                id: importPath
+                                placeholderText: "Paste the path to a Canary JSON file"
+                                Accessible.name: "Settings file path"
+                                enabled: !worker.running
+                                onTextChanged: root.importPreview = null
+                            }
+                            Action {
+                                text: "Preview import"
+                                enabled: !worker.running && !!importPath.text.trim()
+                                onClicked: root.run(["preview-import", importPath.text.trim()])
+                            }
+                            Copy {
+                                Layout.fillWidth: true
+                                visible: !!root.importPreview
+                                wrapMode: Text.WrapAnywhere
+                                text: {
+                                    const p = root.importPreview
+                                    if (!p) return ""
+                                    return p.country + " · " + p.favourites + " favourites · " + p.alerts + " subscriptions"
+                                        + "\nBackground checks " + (p.background ? "on" : "off")
+                                        + " · Extra check " + (p.probe ? "on" : "off")
+                                        + "\nThis replaces your preferences, groups and alert choices. Existing custom services are retained."
+                                        + (p.custom.length ? "\nImported addresses\n" + p.custom.join("\n") : "")
+                                }
+                            }
+                            Action {
+                                visible: !!root.importPreview
+                                enabled: !worker.running
+                                text: "Apply imported settings"
+                                onClicked: root.run(["import", importPath.text.trim(), root.importPreview.checksum])
+                            }
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            visible: root.page === "groups"
+                            Copy { text: "Impact groups"; font.bold: true }
+                            Copy {
+                                Layout.fillWidth: true
+                                text: "Group services by activity, such as Trading or Home. Alerts follow your subscriptions. Manual links stay available here."
+                            }
+                            Action { text: "New group"; onClicked: root.editGroup("") }
+                            Repeater {
+                                model: root.page === "groups" ? Object.keys(root.dataModel.groups || {}) : []
+                                delegate: ColumnLayout {
+                                    id: groupCard
+                                    required property string modelData
+                                    Layout.fillWidth: true
+                                    RowLayout {
+                                        Copy { Layout.fillWidth: true; font.bold: true; text: groupCard.modelData }
+                                        Action { text: "Edit"; onClicked: root.editGroup(groupCard.modelData) }
+                                    }
+                                    Repeater {
+                                        model: root.dataModel.rows.filter(r => ((root.dataModel.groups || {})[groupCard.modelData] || []).includes(r.id))
+                                        delegate: RowLayout {
+                                            id: member
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            Copy {
+                                                Layout.fillWidth: true
+                                                text: member.modelData.name + " · " + (member.modelData.kind === "link" ? "Manual link"
+                                                    : root.incidentCardStatus(member.modelData, root.nowSeconds,
+                                                        member.modelData.cachedActive && !root.hasCurrentStatus(member.modelData, root.nowSeconds)))
+                                            }
+                                            ExternalAction {
+                                                destination: root.serviceLinkLabel(member.modelData)
+                                                destinationUrl: member.modelData.url
+                                                serviceName: member.modelData.name
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            visible: root.page === "edit-group"
+                            Field {
+                                id: groupName
+                                maximumLength: 40
+                                placeholderText: "Group name"
+                                Accessible.name: "Group name"
+                            }
+                            RowLayout {
+                                Action {
+                                    text: "Save group"
+                                    enabled: !worker.running && !!groupName.text.trim() && root.groupMembers.length > 0
+                                    onClicked: root.run(["group", root.originalGroup, groupName.text.trim()].concat(root.groupMembers))
+                                }
+                                Action {
+                                    visible: !!root.originalGroup
+                                    enabled: !worker.running
+                                    text: root.confirmDelete ? "Confirm delete" : "Delete group"
+                                    onClicked: {
+                                        if (root.confirmDelete) root.run(["group", root.originalGroup, ""])
+                                        else root.confirmDelete = true
+                                    }
+                                }
+                            }
+                            Copy {
+                                Layout.fillWidth: true
+                                text: "Choose favourites or subscribed services. A service can belong to several groups."
+                            }
+                            Repeater {
+                                model: root.page === "edit-group" ? root.dataModel.rows.filter(r =>
+                                    r.favourite || r.alert || root.originalMembers.includes(r.id)) : []
+                                delegate: Action {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    checked: root.groupMembers.includes(modelData.id)
+                                    Accessible.checkable: true
+                                    Accessible.checked: checked
+                                    text: (checked ? "✓ " : "") + modelData.name
+                                    onClicked: root.groupMembers = checked ? root.groupMembers.filter(id => id !== modelData.id)
+                                        : root.groupMembers.concat([modelData.id])
+                                }
+                            }
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            visible: root.page === "history"
+                            Copy { Layout.fillWidth: true; font.bold: true; text: root.detailService + " · Last 30 days" }
+                            Copy {
+                                visible: !root.timeline.length
+                                text: worker.running ? "Reading history…" : "No dated incidents in the local cache."
+                            }
+                            Repeater {
+                                model: root.timeline
+                                delegate: ColumnLayout {
+                                    id: entry
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Copy { Layout.fillWidth: true; font.bold: true; text: entry.modelData.title }
+                                    Copy {
+                                        Layout.fillWidth: true
+                                        text: {
+                                            const e = entry.modelData
+                                            let lines = [e.status === "unlisted" ? "No longer listed by provider" : e.status]
+                                            if (e.start) lines.push("Provider start · " + root.when(e.start))
+                                            if (e.seen) lines.push("First seen · " + root.when(e.seen))
+                                            if (e.end) lines.push((e.providerEnd ? "Resolved · " : "Recovery seen · ") + root.when(e.end))
+                                            if (e.start && e.providerEnd && e.end >= e.start)
+                                                lines.push("Duration · " + Math.ceil((e.end - e.start) / 60) + " min")
+                                            if (e.scope.length) lines.push(e.scope.join(", "))
+                                            if (e.connection) lines.push("Connection at first check · " + e.connection)
+                                            return lines.join("\n")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            visible: root.page === "qr"
+                            Copy { Layout.fillWidth: true; font.bold: true; text: root.detailService }
+                            Copy { Layout.fillWidth: true; text: "Scan with your phone using mobile data." }
+                            Image {
+                                Layout.alignment: Qt.AlignHCenter
+                                Layout.preferredWidth: Style.space(228)
+                                Layout.preferredHeight: Style.space(228)
+                                fillMode: Image.PreserveAspectFit
+                                smooth: false
+                                source: root.qrSource
+                            }
+                            Copy { Layout.fillWidth: true; wrapMode: Text.WrapAnywhere; text: root.qrUrl }
+                        }
                         ColumnLayout {
                             Layout.fillWidth: true
                             visible: root.showingStatusKey
@@ -979,7 +1342,25 @@ Panel {
                             SettingSwitch {
                                 preference: "quiet"
                                 label: "Quiet hours"
-                                description: "Pause alerts from 10 pm to 8 am local time, then summarise overnight incidents."
+                                description: "Pause desktop alerts on a local schedule."
+                            }
+                            RowLayout {
+                                visible: root.dataModel.quiet === true
+                                Copy { text: "From" }
+                                Field { id: startTime; Accessible.name: "Start time, 24 hour"; maximumLength: 5; text: root.clockText(root.dataModel.quietStart ?? 1320) }
+                                Copy { text: "to" }
+                                Field { id: endTime; Accessible.name: "End time, 24 hour"; maximumLength: 5; text: root.clockText(root.dataModel.quietEnd ?? 480) }
+                                Action {
+                                    text: "Save times"
+                                    enabled: !worker.running
+                                    onClicked: root.run(["schedule", startTime.text, endTime.text])
+                                }
+                            }
+                            SettingSwitch {
+                                visible: root.dataModel.quiet === true
+                                preference: "digest"
+                                label: "Send a digest after quiet hours"
+                                description: "Summarise incident starts and recoveries in one notification."
                             }
                             Action {
                                 text: root.alertsPaused ? "Resume alerts" : "Pause alerts for one hour"
@@ -1008,6 +1389,7 @@ Panel {
                                     else root.previewColours()
                                 }
                             }
+                            Action { text: "Export or import settings"; onClicked: root.page = "transfer" }
                             Copy { text: "About"; font.bold: true }
                             RowLayout {
                                 Layout.fillWidth: true
@@ -1046,6 +1428,12 @@ Panel {
                         ColumnLayout {
                             Layout.fillWidth: true
                             visible: root.directory
+                            Copy {
+                                Layout.fillWidth: true
+                                text: "Your coverage · " + root.coverage.alerts + " with alerts enabled · "
+                                    + root.coverage.favourites + " favourites (" + root.coverage.manual + " link only)"
+                                font.pixelSize: Style.font.caption
+                            }
                             RowLayout {
                                 Layout.fillWidth: true
                                 Action {
@@ -1138,9 +1526,30 @@ Panel {
                                     }
                                 }
                             }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Repeater {
+                                    model: [{kind: "", label: "All services"}, {kind: "feed", label: "Automatic alerts"},
+                                            {kind: "link", label: "Manual links"}]
+                                    delegate: Action {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        text: (checked ? "✓ " : "") + modelData.label
+                                        checked: root.serviceKind === modelData.kind
+                                        Accessible.name: modelData.label
+                                        Accessible.checkable: true
+                                        Accessible.checked: checked
+                                        onClicked: root.serviceKind = modelData.kind
+                                    }
+                                }
+                            }
                             Copy {
                                 Layout.fillWidth: true
                                 text: {
+                                    if (root.serviceKind === "link")
+                                        return "Open these pages to check manually. Canary has no compatible alert feed for them."
+                                    if (root.serviceKind === "feed")
+                                        return "These services support alerts. Choose Enable alerts to subscribe."
                                     const codes = root.dataModel.providerCountries
                                     return codes && !codes.includes(root.dataModel.country)
                                         ? "Global services are available here. Add your own local provider."
@@ -1197,12 +1606,32 @@ Panel {
                             }
                             Field {
                                 id: serviceUrl
+                                onTextChanged: root.candidate = ""
                                 visible: !root.addedService
                                 enabled: !worker.running
                                 maximumLength: 2048
                                 placeholderText: "https://"
                                 Accessible.name: "Public status or outage checker address"
                                 onAccepted: { if (saveService.enabled) saveService.clicked() }
+                            }
+                            Action {
+                                visible: !root.addedService && !root.candidate
+                                enabled: !worker.running && !!serviceUrl.text.trim()
+                                text: worker.running && worker.command[2] === "discover" ? "Looking…" : "Find a status feed"
+                                onClicked: root.run(["discover", serviceUrl.text])
+                            }
+                            Copy {
+                                Layout.fillWidth: true
+                                visible: !!root.candidate
+                                text: "Suggested status page · " + root.candidate
+                            }
+                            Action {
+                                visible: !!root.candidate
+                                text: "Use this address"
+                                onClicked: {
+                                    if (!serviceName.text.trim()) serviceName.text = root.candidateName
+                                    serviceUrl.text = root.candidate
+                                }
                             }
                             Action {
                                 id: saveService
@@ -1460,7 +1889,7 @@ Panel {
                                     }
                                     Action {
                                         id: moreActions
-                                        visible: !!card.modelData.custom || !!card.modelData.supportsComponents
+                                        visible: !!card.modelData.url
                                         text: "⋯"
                                         Accessible.name: "More actions for " + card.modelData.name
                                         enabled: !worker.running
@@ -1479,6 +1908,23 @@ Panel {
                                                 radius: Style.space(5)
                                                 color: Commons.Color.popups.background
                                                 border.color: Qt.alpha(root.ink, .35)
+                                            }
+                                            Controls.MenuItem {
+                                                visible: card.modelData.kind === "feed" && !card.modelData.noticeOnly
+                                                height: visible ? implicitHeight : 0
+                                                text: "Incident history"
+                                                enabled: !worker.running
+                                                onTriggered: {
+                                                    root.detailReturn = root.page
+                                                    root.detailService = card.modelData.name
+                                                    root.page = "history"
+                                                    root.run(["history", card.modelData.id])
+                                                }
+                                            }
+                                            Controls.MenuItem {
+                                                text: "Scan on phone"
+                                                enabled: !worker.running
+                                                onTriggered: root.showQr(card.modelData.name, card.modelData.url)
                                             }
                                             Controls.MenuItem {
                                                 id: componentAction
@@ -1543,6 +1989,7 @@ Panel {
                         text: "Awaiting first check"
                         font.pixelSize: Style.font.caption
                     }
+                    Action { text: "Groups"; onClicked: root.page = "groups" }
                     Action {
                         text: "Bird status key"
                         onClicked: root.page = "status-key"

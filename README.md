@@ -10,7 +10,7 @@ With **Extra connection check** enabled, the verdict can name a DNS, routing or 
 
 When NetworkManager reports no internet, **Regional outage reports** links to Cloudflare Radar and Georgia Tech IODA for the country selected in Canary. **Other / global** uses the worldwide dashboards. The pages can help you look for a wider disruption from a phone on mobile data. Canary opens a site only when you select its link.
 
-**Upcoming maintenance** shows the next published window for your favourite and alert-enabled services with compatible Statuspage feeds. **Show more maintenance** opens the rest of the list when there are several scheduled windows. Times follow your desktop locale and time zone. Canary checks schedules about every 30 minutes when background checks are enabled, or when you select **Check now**. Planned work leaves desktop alerts and the bird untouched.
+**Upcoming maintenance** shows the next published window for your favourite and alert-enabled services with compatible Statuspage feeds. **Show more maintenance** opens the rest of the list when there are several scheduled windows. Times follow your desktop locale and time zone. Canary checks schedules about every 30 minutes when background checks are enabled, or when you select **Check now**. A missing schedule endpoint is skipped for a day. Planned work leaves desktop alerts and the bird untouched.
 
 Expand **Resolved recently · 24h** to see up to 12 recoveries from favourites and alert-enabled services. Canary shows the provider’s resolution time when it is available. Otherwise it shows when Canary first observed a known incident recover.
 
@@ -18,7 +18,17 @@ Expand **Resolved recently · 24h** to see up to 12 recoveries from favourites a
 
 Select **Check for updates** in Settings to compare your installed version with the latest stable release on GitHub. When a newer version is available, **View release** opens its release page. Canary checks for updates only when asked and installation is manual.
 
-With **Quiet hours** on, Canary counts new incidents and explicit recoveries it observes for your alert subscriptions between 10 pm and 8 am local time. The first check after 8 am sends one low-priority digest if there were changes. A manual pause delays the digest until a later check that day. The digest uses the same alert filters as regular notifications.
+Set **Quiet hours** in Settings using local 24-hour times. The default is 22:00 to 08:00. Daytime schedules also work. Turn on **Send a digest after quiet hours** for one summary of incident starts and explicit recoveries seen during the quiet window. A manual pause delays delivery until a check before the next quiet window.
+
+## Personalise Canary
+
+- **Groups** lets you organise favourites and subscriptions around activities such as work or gaming. Choose **New group**, name it, select services and save. A service can belong to several groups. The panel names groups affected by current incidents and desktop alerts include group names. Adding a member keeps its existing alert choice. Manual links can be opened from the group.
+- In **Add a service**, filter by **Automatic alerts** or **Manual links**. In **Add my own service**, enter the website and choose **Find a status feed**. Canary uses known addresses or checks a public HTTPS Statuspage endpoint under the site's status subdomain. Review the suggested address, choose **Use this address**, then save. Subscriptions are opt-in.
+- Use **⋯ → Incident history** on an incident feed for up to 100 dated entries from the local cache over 30 days. Times depend on the provider and when Canary was running. Duration uses provider timestamps when both are available. Previously cached events may lack observation times.
+- **⋯ → Scan on phone** generates a QR code locally with `qrencode`. Offline, the panel also offers a regional report code and **Network settings**. Use mobile data on the phone.
+- **Settings → Export or import settings** creates a new private JSON file in the chosen folder. To restore, paste its local path, preview the selection and choose **Apply imported settings**. This replaces preferences and groups, keeps existing custom services and leaves incident history on this device. Exported URLs and group names may be personal.
+
+The portable file uses UTF-8 JSON with `format` set to `canary-settings`, `version` set to 1 and a `settings` object. Service IDs identify favourites, alerts, group members and component filters. Quiet times are minutes after local midnight. See `portable.py` for the field definitions and validation. Windows Canary needs an importer for this format.
 
 With **Show all services on main panel** off, background checks focus on favourites and alert-enabled feeds. Opening the panel or using **Check now** can refresh the full built-in directory. You can star services and change alert choices while a feed check is running. If alerts are enabled and background checks are off, the panel offers **Turn on background checks** so alerts can run while the panel is closed.
 
@@ -46,7 +56,7 @@ Most alert choices are whole provider feeds. Grok Bot is filtered to its labelle
 
 Incident notifications put the service and change in the title, with up to two short lines below. Escalations and explicit recoveries update the original notification when it is still available. Three or more new updates in the same check are grouped. Recovery and test notifications use low urgency.
 
-Local data lives in `$XDG_STATE_HOME/omarchy-service-outages` or `~/.local/state/omarchy-service-outages`. The only desktop dependencies beyond Omarchy are Python 3 and `notify-send`.
+Local data lives in `$XDG_STATE_HOME/omarchy-service-outages` or `~/.local/state/omarchy-service-outages`. Canary uses Python 3, `notify-send` and NetworkManager. QR codes require `qrencode`.
 
 ## Install on Omarchy
 
@@ -61,6 +71,14 @@ For an existing Git-managed installation, run `omarchy plugin update shaggyrs6.s
 To disable the widget, run `omarchy plugin disable shaggyrs6.service-outages`.
 
 ## Screenshots
+
+The following v0.5.1 examples use sample incidents and settings.
+
+| An incident affecting Development | Personal impact groups |
+| --- | --- |
+| ![Service verdict and affected group](screenshots/v0.5.1/favourites.png) | ![Development and Gaming groups](screenshots/v0.5.1/groups.png) |
+
+[Group editor](screenshots/v0.5.1/edit-group.png) · [Incident history](screenshots/v0.5.1/history.png) · [Coverage](screenshots/v0.5.1/directory.png) · [Feed discovery](screenshots/v0.5.1/custom.png) · [QR code](screenshots/v0.5.1/qr.png) · [Quiet hours](screenshots/v0.5.1/settings.png) · [Settings import](screenshots/v0.5.1/transfer.png)
 
 | Connection verdict and last known incidents | Component alert filters |
 | --- | --- |
@@ -99,7 +117,7 @@ To disable the widget, run `omarchy plugin disable shaggyrs6.service-outages`.
 
 ## Contributing provider entries
 
-To contribute a provider directory entry, add its country code, service name and public outage URL to `LINKS` in `outages.py`. Add the service ID to the relevant category when it belongs outside internet and mobile. Add alternate names to `SEARCH_ALIASES` where they help people find the provider. Use `LINK_LABELS` when the provider link needs a more specific label. Run the catalogue integrity test, verify that the provider page opens, and check that its entry appears with the right country selected. Thanks to [@tolixx](https://github.com/tolixx) for the [Netherlands directory](https://github.com/shaggyrs6-netizen/omarchy-canary/pull/1).
+To contribute a provider directory entry, add its country code, service name and public outage URL to `LINKS` in `catalogue.json`. Add the service ID to the relevant category when it belongs outside internet and mobile. Add alternate names to `SEARCH_ALIASES` where they help people find the provider. Use `LINK_LABELS` when the provider link needs a more specific label. Run the catalogue integrity test, verify that the provider page opens, and check that its entry appears with the right country selected. Thanks to [@tolixx](https://github.com/tolixx) for the [Netherlands directory](https://github.com/shaggyrs6-netizen/omarchy-canary/pull/1).
 
 ## Running tests
 

@@ -1,4 +1,5 @@
 """Local incident cache and desktop notification helper."""
+import base64
 import contextlib
 from dataclasses import dataclass, field
 import datetime as dt
@@ -26,6 +27,8 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
+import portable
+
 SOURCES = {
     "openai": ("OpenAI / ChatGPT", "rss", "https://status.openai.com/feed.rss", "https://status.openai.com/"),
     "claude": ("Claude", "summary", "https://status.claude.com/api/v2/incidents.json", "https://status.claude.com/"),
@@ -50,351 +53,12 @@ SOURCE_COUNTRIES = {"cash-app": "US", "se-swish": "SE"}
 COUNTRIES = {"global": "Other / global", **json.loads(
     Path(__file__).with_name("countries.json").read_text(encoding="utf-8"))}
 # ID -> country, name, kind of check, provider page, provider alert help (optional).
-LINKS = {
-    "xfinity": ("US", "Xfinity", "Home broadband · address lookup", "https://www.xfinity.com/support/statusmap", "https://www.xfinity.com/support/articles/proactive-outage-notifications"),
-    "tds": ("US", "TDS Telecom", "Home broadband · address lookup", "https://tdstelecom.com/support/outage.html", "https://tdstelecom.com/support/outage.html"),
-    "att": ("US", "AT&T Internet / Fiber", "Home broadband · address lookup", "https://www.att.com/outages/"),
-    "spectrum": ("US", "Spectrum", "Home broadband · provider account", "https://www.spectrum.net/support/troubleshooting-your-spectrum-services-after-outage/"),
-    "cox": ("US", "Cox", "Home broadband · provider account", "https://www.cox.com/residential/support/outages.html"),
-    "fios": ("US", "Verizon Fios / 5G Home", "Home broadband · network check", "https://www.verizon.com/support/check-network-status/"),
-    "frontier": ("US", "Frontier", "Home broadband · address lookup", "https://frontier.com/helpcenter/internet/troubleshooting/check-for-service-outages"),
-    "optimum": ("US", "Optimum", "Home broadband · outage map", "https://www.optimum.net/support/outage/"),
-    "gfiber": ("US", "Google Fiber", "Home broadband · address lookup", "https://gfiber.com/outage/check", "https://www.prd.gfiber.com/support/en/answer/1952/"),
-    "quantum": ("US", "Quantum Fiber", "Home broadband · provider account", "https://www.quantumfiber.com/support/speed-performance/outages"),
-    "centurylink": ("US", "CenturyLink", "Home broadband · provider support", "https://www.centurylink.com/home/help/internet/internet-or-phone-not-working.html"),
-    "tmobile-home": ("US", "T-Mobile Home Internet", "Home broadband · T-Life diagnostics", "https://www.t-mobile.com/support/home-internet/customer-support"),
-    "verizon-mobile": ("US", "Verizon Wireless", "Mobile · network check", "https://www.verizon.com/support/check-network-status/", "https://www.verizon.com/support/network-outage-faqs/"),
-    "tmobile": ("US", "T-Mobile Wireless", "Mobile · provider sign-in", "https://network.t-mobile.com/"),
-    "att-mobile": ("US", "AT&T Wireless", "Mobile · local outage checker", "https://www.att.com/outages/"),
-    "mte": ("US", "Middle Tennessee Electric", "Local power · outage map", "https://mte.com/outages", "https://mte.com/emergency-management-and-outage-alerts"),
-    "chase": ("US", "Chase", "Online and mobile banking support", "https://www.chase.com/digital/customer-service"),
-    "bank-of-america": ("US", "Bank of America", "Online banking support", "https://www.bankofamerica.com/customer-service/contact-us/online-banking/"),
-    "citi": ("US", "Citibank", "Personal banking support", "https://online.citi.com/US/ag/contactus"),
-    "wells-fargo": ("US", "Wells Fargo", "Online banking support", "https://www.wellsfargo.com/help/online-banking/"),
-    "us-bank": ("US", "U.S. Bank", "Online and mobile banking support", "https://www.usbank.com/customer-service/personal-banking/mobile-and-online-banking.html"),
-    "capital-one": ("US", "Capital One", "Account and sign-in support", "https://www.capitalone.com/help-center/"),
-    "pnc": ("US", "PNC Bank", "Online and mobile banking support", "https://www.pnc.com/en/customer-service/online-mobile-customer-service.html"),
-    "truist": ("US", "Truist", "Online and mobile banking support", "https://www.truist.com/contact/products-and-services-directory"),
-    "td-us": ("US", "TD Bank", "US personal banking support", "https://www.td.com/us/en/personal-banking/help-center"),
-    "venmo": ("US", "Venmo", "App error troubleshooting and support", "https://help.venmo.com/cs/articles/error-messages-vhel262"),
-    "zelle": ("US", "Zelle", "Payment troubleshooting and support", "https://www.zellepay.com/contact-us"),
-    "walmart-us": ("US", "Walmart", "Walmart.com orders, pickup and delivery support", "https://www.walmart.com/help"),
-    "amazon-us": ("US", "Amazon Shopping", "Amazon.com orders and account support", "https://digprjsurvey.amazon.com/csad/help/node/GSD587LKW72HKU2V"),
-    "bt": ("GB", "BT Broadband", "Home broadband · service checker", "https://www.bt.com/help/check-service-status"),
-    "virgin": ("GB", "Virgin Media", "Home broadband · service checker", "https://www.virginmedia.com/help/service-status"),
-    "sky": ("GB", "Sky", "Home broadband · service checker", "https://www.sky.com/help/servicestatus"),
-    "ee": ("GB", "EE", "Mobile · network check", "https://myaccount.ee.co.uk/networkchecker/checkservice"),
-    "o2": ("GB", "O2", "Mobile · network check", "https://status.o2.co.uk/"),
-    "vodafone": ("GB", "Vodafone UK", "Mobile · network check", "https://www.vodafone.co.uk/network/status-checker"),
-    "three": ("GB", "Three UK", "Mobile · network check", "https://www.three.co.uk/support/network-and-coverage/network-support"),
-    "talktalk": ("GB", "TalkTalk", "Home broadband · service checker", "https://help-centre.talktalk.co.uk/Service_Status"),
-    "plusnet": ("GB", "Plusnet", "Broadband troubleshooting and support", "https://www.plus.net/help/plusnet-broadband-help/"),
-    "hyperoptic": ("GB", "Hyperoptic", "Home broadband · outage checker", "https://www.hyperoptic.com/support/internet-and-wi-fi/check-service-status-and-outages"),
-    "lloyds": ("GB", "Lloyds Bank", "Online and mobile banking service status", "https://www.lloydsbank.com/help-guidance/service-status.html"),
-    "nationwide": ("GB", "Nationwide", "Internet banking and app service status", "https://www.nationwide.co.uk/ways-to-bank/service-status"),
-    "natwest": ("GB", "NatWest", "Online and mobile banking service status", "https://www.natwest.com/service-status.html"),
-    "barclays": ("GB", "Barclays", "Online banking troubleshooting and support", "https://www.barclays.co.uk/help/ways-to-bank/online-banking/"),
-    "uk-power-networks": ("GB", "UK Power Networks", "Local power · outage map", "https://www.ukpowernetworks.co.uk/power-cut/map"),
-    "royal-mail": ("GB", "Royal Mail", "Postal and delivery service updates", "https://www.royalmail.com/service-update"),
-    "amazon-gb": ("GB", "Amazon Shopping UK", "Amazon.co.uk orders and account support", "https://digprjsurvey.amazon.co.uk/csad/help/node/GSD587LKW72HKU2V"),
-    "rogers": ("CA", "Rogers / Shaw", "Broadband and mobile · provider outage support", "https://www.rogers.com/support/outage"),
-    "bell": ("CA", "Bell", "Broadband and mobile · service checker", "https://support.bell.ca/Outage-Check"),
-    "telus": ("CA", "TELUS", "Broadband and mobile · service checker", "https://www.telus.com/outages", "https://www.telus.com/en/support/article/service-outage"),
-    "videotron": ("CA", "Vidéotron", "Broadband and mobile · outage information", "https://www.videotron.com/en/support/outages"),
-    "cogeco": ("CA", "Cogeco", "Home broadband · postal code lookup", "https://www.cogeco.ca/en/support/outages"),
-    "koodo": ("CA", "Koodo Mobile", "Mobile network troubleshooting and support", "https://www.koodomobile.com/en/help/im-not-getting-any-network-service"),
-    "rbc": ("CA", "RBC Royal Bank", "Online and mobile banking support", "https://www.rbcroyalbank.com/customer-service/"),
-    "td-ca": ("CA", "TD Canada Trust", "EasyWeb and mobile banking support", "https://www.td.com/ca/en/personal-banking/contact-us"),
-    "scotiabank": ("CA", "Scotiabank", "Personal and digital banking support", "https://www.scotiabank.com/ca/en/personal/contact-us.html"),
-    "bmo": ("CA", "BMO Bank of Montreal", "Online and mobile banking support", "https://www.bmo.com/main/personal/contact-centre-support-tool/"),
-    "cibc": ("CA", "CIBC", "Personal and digital banking support", "https://www.cibc.com/en/contact-us.html"),
-    "interac": ("CA", "Interac e-Transfer", "Payment troubleshooting and support", "https://www.interac.ca/en/resources/personal-resources/personal-faq/interac-e-transfer/"),
-    "bc-hydro": ("CA", "BC Hydro", "Local power · outage map", "https://www.bchydro.com/power-outages/app/outage-map.html"),
-    "hydro-quebec": ("CA", "Hydro-Québec", "Local power · outage map", "https://infopannes.solutions.hydroquebec.com/info-pannes/pannes/pannes-en-cours?langue=en"),
-    "hydro-one": ("CA", "Hydro One", "Local power · outage map", "https://stormcentre.hydroone.com/"),
-    "walmart-ca": ("CA", "Walmart Canada", "Walmart.ca orders, pickup and delivery support", "https://www.walmart.ca/en/help"),
-    "telstra": ("AU", "Telstra", "Broadband and mobile · outage checker", "https://www.telstra.com.au/outages"),
-    "optus": ("AU", "Optus", "Broadband and mobile · service checker", "https://www.optus.com.au/living-network/service-status"),
-    "nbn": ("AU", "nbn", "Fixed broadband network · address lookup", "https://www.nbnco.com.au/support/network-status"),
-    "kpn": ("NL", "KPN", "Broadband and mobile · outage checker", "https://www.kpn.com/service/storingen"),
-    "ziggo": ("NL", "Ziggo", "Home broadband · outage checker", "https://www.ziggo.nl/klantenservice/storingen"),
-    "vodafone-nl": ("NL", "Vodafone NL", "Mobile · outage checker", "https://www.vodafone.nl/storingen"),
-    "odido": ("NL", "Odido", "Broadband and mobile · outage checker", "https://www.odido.nl/storingen-en-onderhoud"),
-    "delta": ("NL", "DELTA Fiber", "Home broadband · outage checker", "https://www.delta.nl/klantenservice/storingen/"),
-    "freedom": ("NL", "Freedom Internet", "Home broadband · outage page", "https://www.freedom.nl/storingen"),
-    "liander": ("NL", "Liander", "Local power and gas · outage map", "https://www.liander.nl/storingen-en-onderhoud"),
-    "stedin": ("NL", "Stedin", "Local power and gas · outage map", "https://www.stedin.net/storingen"),
-    "enexis": ("NL", "Enexis", "Local power and gas · outage map", "https://www.enexis.nl/storingen-en-onderhoud"),
-    "br-cemig": ("BR", "Cemig", "Minas Gerais · scheduled power cuts", "https://www.cemig.com.br/desligamento-programado/"),
-    "br-claro": ("BR", "Claro Brasil", "Home internet and TV · Minha Claro diagnostics", "https://www.claro.com.br/atendimento/suporte-tecnico-residencial"),
-    "br-enel-distribuicao": ("BR", "Enel Distribuição Brasil", "Regional electricity · customer outage lookup", "https://www.enel.com.br/pt/servico/consultar-falta-de-luz.html"),
-    "br-nubank": ("BR", "Nubank", "Mobile banking · app disruption guidance", "https://blog.nubank.com.br/aplicativo-nubank-fora-do-ar-esta-tudo-bem-saiba-o-que-fazer/"),
-    "de-bayernwerk-netz": ("DE", "Bayernwerk Netz", "Bavaria · electricity outage map", "https://www.bayernwerk-netz.de/de/bayernwerk-netz-gmbh/presse-kontakt/stoerungsauskunft.html"),
-    "de-deutsche-telekom": ("DE", "Deutsche Telekom", "Home internet and phone · line and fault status", "https://www.telekom.de/hilfe/hilfe-bei-stoerungen/uebersicht-status"),
-    "de-dhl-paket": ("DE", "DHL Paket Deutschland", "Parcel delivery · tracking issues and delay guidance", "https://www.dhl.de/de/privatkunden/hilfe-kundenservice/sendungsverfolgung/probleme-loesungen.html"),
-    "de-ing-deutschland": ("DE", "ING Deutschland", "Online and mobile banking · scheduled maintenance notices", "https://www.ing.de/wissen/releases-downtimes/"),
-    "de-o2": ("DE", "O2 Germany", "Mobile network · address Live-Check", "https://www.o2online.de/netz/netzstoerung/"),
-    "de-vodafone": ("DE", "Vodafone Deutschland", "Cable, DSL, fiber and mobile · address outage finder", "https://www.vodafone.de/hilfe/stoerung.html"),
-    "es-edistribucion": ("ES", "e-distribución", "Electricity distribution · live outage map and planned works", "https://www.edistribucion.com/es/averias.html", "https://www.edistribucion.com/content/edistribucion/es/servicios/cortes-averias/suscripcion-cortes-averias.html"),
-    "es-ide-iberdrola": ("ES", "i-DE (Grupo Iberdrola)", "Regional electricity · town or address lookup", "https://www.i-de.es/averias-cortes-luz/mapa-averias"),
-    "es-movistar": ("ES", "Movistar España", "Fiber, mobile and TV · fault diagnostics and ticket status", "https://www.movistar.es/atencion-cliente/averias-soporte-tecnico"),
-    "es-orange": ("ES", "Orange Spain", "Home internet · connection troubleshooting", "https://ayuda.orange.es/particulares/internet-y-wi-fi/configuracion-e-instalacion/6870-problemas-de-conexion-en-casa-soluciones-rapidas-antes-de-llamar-al-tecnico"),
-    "es-vodafone": ("ES", "Vodafone Spain", "Home internet · connection troubleshooting", "https://ayudacliente.vodafone.es/particulares/internet-y-fijo/wifi-y-router/que-pasos-seguir-cuando-no-tienes-internet/"),
-    "fr-bouygues-telecom": ("FR", "Bouygues Telecom", "Mobile network · address quality and incident lookup", "https://www.assistance.bouyguestelecom.fr/mobile-incident-panne-reseau"),
-    "fr-enedis": ("FR", "Enedis", "Electricity distribution · address power cut checker", "https://www.enedis.fr/panne-et-interruption"),
-    "fr-grdf": ("FR", "GRDF", "Natural gas distribution · InfoCoupure address checker", "https://infocoupure.grdf.fr/icfo-gpublic/"),
-    "fr-la-poste": ("FR", "La Poste", "Postal and parcel delivery · service disruption notices", "https://aide.laposte.fr/kb/guide/fr/conditions-meteorologiques-et-autres-perturbations-impacts-sur-la-distribution-postale-N1pZI5MFvb"),
-    "fr-orange": ("FR", "Orange France", "Home internet and phone · local network checker guide", "https://assistance.orange.fr/article/infos-reseau-internet-et-fixe-presentation_303052"),
-    "fr-sfr": ("FR", "SFR", "Mobile network · public cell site outage and maintenance table", "https://assistance.sfr.fr/carte-incident-reseau-mobile.html"),
-    "ie-eir": ("IE", "eir", "Broadband and landline · account line fault checker", "https://eir.ie/network-status"),
-    "ie-esb-networks": ("IE", "ESB Networks", "Electricity network · live PowerCheck outage map", "https://powercheck.esbnetworks.ie/", "https://www.esbnetworks.ie/services/power-outages/Get-planned-outage-updates"),
-    "ie-three": ("IE", "Three Ireland", "Mobile and broadband · county outage and planned work list", "https://www.three.ie/support/outages-planned-work.html"),
-    "ie-uisce-eireann": ("IE", "Uisce Éireann", "Water supply · local disruption map", "https://www.water.ie/in-your-area?map=supply-and-service-updates", "https://www.water.ie/water-service-updates"),
-    "ie-virgin-media": ("IE", "Virgin Media Ireland", "Home broadband · account-number line check", "https://www.virginmedia.ie/customer-support/support-by-topic/service-status/"),
-    "ie-vodafone": ("IE", "Vodafone Ireland", "Broadband, mobile and TV · live service updates", "https://www.vodafone.ie/service-updates"),
-    "in-delhi-power": ("IN", "Delhi Power Department", "Delhi · planned power outage reports", "https://power.delhi.gov.in/power/daily-power-outage-reportsplanned"),
-    "in-jio": ("IN", "Jio", "JioFiber broadband · MyJio network diagnostics guide", "https://www.jio.com/help/helpful-tips/fiber/run-diagnostics/"),
-    "in-tata-power-mumbai": ("IN", "Tata Power", "Mumbai · current and planned power outages", "https://customerportal.tatapower.com/TPCD/OuterOutage.aspx"),
-    "it-areti": ("IT", "Areti", "Rome · electricity outage map", "https://www.areti.it/assistenza/interruzioni-e-guasti-rete-elettrica"),
-    "it-e-distribuzione": ("IT", "E-Distribuzione", "Electricity distribution · outage map and supply code lookup", "https://www.e-distribuzione.it/interruzione-corrente-primo.html"),
-    "it-iliad": ("IT", "iliad Italia", "Home fibre · iliadbox connection troubleshooting", "https://assistenza.iliad.it/privati/fibra/supporto/risoluzione-problemi-iliadbox"),
-    "it-tim": ("IT", "TIM", "Home internet · diagnose or report a fault", "https://www.tim.it/assistenza/assistenza-tecnica/servizi-online/apri-segnalazione"),
-    "jp-kddi-au": ("JP", "KDDI / au", "Mobile and au Hikari fiber · outage and maintenance notices", "https://www.kddi.com/personal/notice/"),
-    "jp-kepco-td": ("JP", "Kansai Transmission and Distribution", "Kansai · electricity outage bulletin", "https://www.kansai-td.co.jp/teiden-info/index.php?ScreenName=MP00"),
-    "jp-ntt-docomo": ("JP", "NTT DOCOMO", "Mobile network · Japanese service outage status board", "https://www.docomo.ne.jp/info/service_status/"),
-    "jp-ntt-east": ("JP", "NTT East", "FLET'S Hikari fiber and landline · outage and maintenance notices", "https://www.ntt-east.co.jp/disclosure/construction.html"),
-    "jp-paypay": ("JP", "PayPay", "Mobile QR payment app · official outage notices", "https://paypay.ne.jp/notice/obstacle/"),
-    "jp-softbank": ("JP", "SoftBank", "Mobile network · service outage and recovery notices", "https://www.softbank.jp/mobile/info/personal/important/"),
-    "jp-tepco-pg": ("JP", "TEPCO Power Grid", "Tokyo and Kanto · electricity outage map", "https://teideninfo.tepco.co.jp/"),
-    "jp-yamato-transport": ("JP", "Yamato Transport", "TA-Q-BIN parcel delivery · regional delay and suspension tracker", "https://www.kuronekoyamato.co.jp/ytc/chien/chien_hp.html"),
-    "ch-bkw": ("CH", "BKW", "Regional electricity · outage map and fault information", "https://strom.bkw.com/de/priv/dienstleistungen-fuer-haushalte/stoerungen-und-unterbrueche"),
-    "ch-salt": ("CH", "Salt", "Mobile and home internet · service interruptions", "https://www.salt.ch/de/mobile/network-and-service-interruptions"),
-    "ch-sunrise": ("CH", "Sunrise", "Telecoms · current service notices", "https://www.sunrise.ch/en/support/current-malfunctions"),
-    "ch-swisscom": ("CH", "Swisscom", "Home internet and mobile · network status", "https://www.swisscom.ch/en/residential/help/network-and-service-status.html"),
-    "id-gopay": ("ID", "GoPay", "Mobile payments · transaction and app troubleshooting", "https://gopay.co.id/bantuan/pengaturan-akun-aplikasi/saya-tidak-dapat-menggunakan-gopay"),
-    "id-indihome": ("ID", "IndiHome", "Home broadband · connection troubleshooting", "https://www.telkomsel.com/support/koneksi-indihome-bermasalah"),
-    "id-myrepublic": ("ID", "MyRepublic Indonesia", "Home broadband · check connection and modem", "https://www.myrepublic.co.id/blog/cara-cek-jaringan-dan-restart-modem-mandiri"),
-    "id-pln": ("ID", "PLN", "Electricity · report or follow faults using PLN Mobile", "https://layanan.pln.co.id/pln-mobile"),
-    "kr-kt": ("KR", "KT", "Home internet and TV · fault diagnostics", "https://help.kt.com/asreq/HomeAsReqStatusInfo.do"),
-    "kr-kt-notices": ("KR", "KT Network Notices", "Telecoms · service interruptions and maintenance notices", "https://inside.kt.com/html/notice/net_notice_list.html"),
-    "kr-lg-uplus": ("KR", "LG U+", "Telecoms · network disruption notices", "https://www.lguplus.com/footer/issue-status"),
-    "kr-sk-broadband": ("KR", "SK Broadband", "Home internet · connection troubleshooting", "https://blog.bworld.co.kr/2026/11/14/internet-disconnect-self-check-before-as/"),
-    "mx-cfe": ("MX", "CFE", "Electricity · how to report a supply fault", "https://ventanilla.energia.gob.mx/detalle_tramite/MzU5"),
-    "mx-izzi": ("MX", "izzi", "Home internet and TV · fault reporting and support", "https://ayudaizzi.izzi.mx/hc/es/articles/10615665360154-Reporta-fallas-de-tu-servicio-izzi"),
-    "mx-telmex": ("MX", "Telmex", "Home broadband · sign in to report a connection fault", "https://mitelmex.telmex.com/web/mitelmex-hogar/reporte-internet"),
-    "nz-2degrees": ("NZ", "2degrees", "Mobile and broadband · network status", "https://www.2degrees.nz/network-status"),
-    "nz-one": ("NZ", "One NZ", "Mobile and home internet · network outages", "https://one.nz/help/network-status/"),
-    "nz-spark": ("NZ", "Spark NZ", "Mobile and broadband · network outages and updates", "https://www.spark.co.nz/online/help/outages"),
-    "nz-vector": ("NZ", "Vector", "Auckland · electricity outage map", "https://help.vector.co.nz/map/1000"),
-    "ph-gcash": ("PH", "GCash", "Mobile payments · service advisories and maintenance", "https://help.gcash.com/hc/en-us/p/service-status"),
-    "ph-globe": ("PH", "Globe", "Mobile and broadband · network troubleshooting", "https://www.globe.com.ph/help/troubleshooting"),
-    "ph-meralco": ("PH", "Meralco", "Greater Manila and nearby areas · outages and planned works", "https://www.meralco.com.ph/residential/outages-center"),
-    "ph-pldt": ("PH", "PLDT Home", "Home internet · line status and repair ticket lookup", "https://status.pldthome.com/"),
-    "pl-energa": ("PL", "Energa-Operator", "Regional electricity · current outages", "https://energa-operator.pl/uslugi/awarie-i-wylaczenia/wylaczenia-biezace", "https://energa-operator.pl/aktualnosci/862015/energa-operator-wprowadza-bezplatne-alerty-o-wylaczeniach"),
-    "pl-orange": ("PL", "Orange Polska", "Mobile internet · network and fault troubleshooting", "https://www.orange.pl/view/pomoc-techniczna-internet-mobilny"),
-    "pl-tauron": ("PL", "TAURON Dystrybucja", "Regional electricity · current and planned interruptions", "https://www.tauron-dystrybucja.pl/wylaczenia"),
-    "se-ellevio": ("SE", "Ellevio", "Regional electricity · current and planned outages", "https://avbrottskarta.ellevio.se/"),
-    "se-tele2": ("SE", "Tele2", "Home broadband · status and troubleshooting", "https://www.tele2.se/support/drift-och-felsok?kategori=bredband"),
-    "se-telia": ("SE", "Telia Sweden", "Fixed network · service interruptions", "https://www.telia.se/support/driftinformation-fast"),
-    "se-vattenfall": ("SE", "Vattenfall Eldistribution", "Regional electricity · active outage map", "https://www.vattenfalleldistribution.se/stromavbrott/pagaende-stromavbrott/"),
-    "tr-ayedas": ("TR", "AYEDAŞ", "Asian Istanbul · electricity outage lookup", "https://online.ayedas.com.tr/elektrik-kesintisi-sorgulama"),
-    "tr-turk-telekom": ("TR", "Türk Telekom", "Home internet · line fault reporting and status", "https://onlineislemler.turktelekom.com.tr/boim/bohm-misafir-ariza-islemleri-ve-ariza-sorgulama.jsp"),
-    "tr-turknet": ("TR", "Turknet", "Home broadband · provider diagnostics", "https://www.turk.net/dijital-onarim-hizmeti"),
-    "za-cape-town-electricity": ("ZA", "City of Cape Town Electricity", "Cape Town · load-shedding schedules and outage information", "https://www.capetown.gov.za/family-and-home/residential-utility-services/residential-electricity-services/load-shedding-and-outages/"),
-    "za-eskom": ("ZA", "Eskom", "Electricity · report faults and check a report", "https://www.eskom.co.za/distribution/alfred-chat-bot/"),
-    "za-openserve": ("ZA", "Openserve", "Fibre · line fault enquiry", "https://connect.openserve.co.za/pages/fibre-line-connection-fault-enquiry"),
-    "za-vuma": ("ZA", "Vuma", "Fibre network · outages and maintenance", "https://vumatel.co.za/network-status"),
-    "starlink": ("global", "Starlink", "Satellite broadband · Starlink app alerts", "https://starlink.com/us/support/article/5483745b-f8f0-d9c4-4d57-17c35a7c233a"),
-    "instagram": ("global", "Instagram", "Consumer reports", "https://downdetector.com/status/instagram/"),
-    "facebook": ("global", "Facebook", "Consumer reports", "https://downdetector.com/status/facebook/"),
-    "youtube": ("global", "YouTube", "Official known issues", "https://support.google.com/youtube/threads?thread_filter=%28purpose%3Aknown_issue%29"),
-    "outlook": ("global", "Outlook.com", "Microsoft consumer status", "https://status.cloud.microsoft/"),
-    "m365": ("global", "Microsoft Teams / Microsoft 365", "Microsoft service health", "https://status.cloud.microsoft/m365"),
-    "radar": ("global", "Cloudflare Radar", "Regional and network disruptions", "https://radar.cloudflare.com/outage-center"),
-    "steam": ("global", "Steam", "Unofficial Steam network dashboard", "https://steamstat.us/"),
-    "playstation": ("global", "PlayStation Network", "PlayStation service status", "https://status.playstation.com/"),
-    "xbox": ("global", "Xbox Network", "Xbox service status", "https://support.xbox.com/xbox-live-status"),
-    "roblox": ("global", "Roblox", "Roblox service status", "https://status.roblox.com/"),
-    "nintendo": ("global", "Nintendo Switch Online", "Network maintenance and operational status", "https://www.nintendo.com/en-gb/Support/Online-Connection/Network-Maintenance-Information/Network-Maintenance-Information-241479.html"),
-    "paypal": ("global", "PayPal", "PayPal production service status", "https://status.paypal.com/"),
-}
-CATEGORIES = {
-    "Gaming": ("epic", "steam", "playstation", "xbox", "roblox", "nintendo"),
-    "Banking": ("chase", "bank-of-america", "citi", "wells-fargo", "us-bank", "capital-one",
-                "pnc", "truist", "td-us", "lloyds", "nationwide", "natwest", "barclays",
-                "rbc", "td-ca", "scotiabank", "bmo", "cibc", "br-nubank", "de-ing-deutschland"),
-    "Payments": ("paypal", "venmo", "zelle", "cash-app", "interac", "jp-paypay", "id-gopay", "ph-gcash", "se-swish"),
-    "Shopping & delivery": ("amazon-us", "amazon-gb", "walmart-us", "walmart-ca", "royal-mail",
-                            "de-dhl-paket", "fr-la-poste", "jp-yamato-transport"),
-    "Internet & mobile": ("starlink", "radar"),
-    "Power & utilities": ("mte", "uk-power-networks", "bc-hydro", "hydro-quebec", "hydro-one", "liander", "stedin", "enexis",
-                          "br-cemig", "br-enel-distribuicao", "de-bayernwerk-netz", "es-edistribucion",
-                          "es-ide-iberdrola", "fr-enedis", "fr-grdf", "ie-esb-networks", "ie-uisce-eireann",
-                          "in-delhi-power", "in-tata-power-mumbai", "it-areti", "it-e-distribuzione",
-                          "jp-kepco-td", "jp-tepco-pg",
-                          "ch-bkw", "id-pln", "mx-cfe", "nz-vector",
-                          "ph-meralco", "pl-energa", "pl-tauron", "se-ellevio",
-                          "se-vattenfall", "tr-ayedas", "za-cape-town-electricity", "za-eskom"),
-    "Apps & cloud": (),
-    "Custom services": (),
-}
+CATALOGUE = json.loads(Path(__file__).with_name("catalogue.json").read_text(encoding="utf-8"))
+LINKS = {key: tuple(row) for key, row in CATALOGUE["LINKS"].items()}
+CATEGORIES = {name: tuple(ids) for name, ids in CATALOGUE["CATEGORIES"].items()}
 CATEGORY_BY_ID = {key: name for name, keys in CATEGORIES.items() for key in keys}
-SEARCH_ALIASES = {
-    "ch-bkw": ("BKW Stromausfall",),
-    "id-gopay": ("Gojek GoPay",),
-    "id-indihome": ("Telkomsel IndiHome",),
-    "id-myrepublic": ("MyRep Air",),
-    "id-pln": ("PLN Mobile", "Perusahaan Listrik Negara"),
-    "kr-kt": ("올레", "케이티"),
-    "kr-kt-notices": ("KT 통신서비스",),
-    "kr-lg-uplus": ("LG유플러스",),
-    "kr-sk-broadband": ("SK브로드밴드", "B tv"),
-    "mx-cfe": ("Comisión Federal de Electricidad", "CFE Contigo"),
-    "mx-izzi": ("izzi telecom",),
-    "mx-telmex": ("Infinitum", "Mi Telmex"),
-    "nz-2degrees": ("Two Degrees",),
-    "nz-one": ("Vodafone New Zealand", "Vodafone NZ"),
-    "ph-globe": ("Globe Telecom", "GlobeOne"),
-    "ph-meralco": ("Manila Electric Company", "Brownouts"),
-    "ph-pldt": ("PLDTracker", "PLDT Fiber"),
-    "pl-energa": ("Energa",),
-    "pl-orange": ("Orange Poland", "Mój Orange"),
-    "pl-tauron": ("Tauron",),
-    "se-telia": ("Telia Sverige",),
-    "se-vattenfall": ("Vattenfall",),
-    "tr-ayedas": ("AYEDAS", "Anadolu Yakası Elektrik Dağıtım"),
-    "tr-turk-telekom": ("Turk Telekom", "TTNET"),
-    "tr-turknet": ("TürkNet",),
-    "za-cape-town-electricity": ("City of Cape Town", "Load shedding"),
-    "za-eskom": ("Alfred", "Eskom Distribution"),
-    "za-openserve": ("Openserve Connect",),
-    "za-vuma": ("Vumatel",),
-    "br-cemig": ("Companhia Energética de Minas Gerais",),
-    "br-claro": ("Claro Fibra", "Minha Claro"),
-    "br-enel-distribuicao": ("Enel Brasil", "Enel SP", "Enel RJ", "Enel CE"),
-    "br-nubank": ("Nu",),
-    "de-bayernwerk-netz": ("Bayernwerk", "Störungsauskunft Bayernwerk"),
-    "de-deutsche-telekom": ("Telekom", "T-Mobile DE"),
-    "de-dhl-paket": ("DHL", "Deutsche Post DHL"),
-    "de-ing-deutschland": ("ING", "ING-DiBa"),
-    "de-o2": ("o2", "Telefónica Germany"),
-    "de-vodafone": ("Vodafone DE", "Kabel Deutschland", "Unitymedia"),
-    "es-edistribucion": ("Endesa Distribución", "EDISTRIBUCIÓN"),
-    "es-ide-iberdrola": ("Iberdrola Distribución", "i-DE"),
-    "es-movistar": ("Movistar", "Telefónica España"),
-    "es-orange": ("Orange España",),
-    "es-vodafone": ("Vodafone España",),
-    "fr-bouygues-telecom": ("Bouygues", "Bbox"),
-    "fr-enedis": ("ERDF",),
-    "fr-grdf": ("Gaz Réseau Distribution France", "InfoCoupure"),
-    "fr-la-poste": ("Colissimo", "Chronopost"),
-    "fr-orange": ("Orange", "Sosh", "Météo du réseau Orange"),
-    "fr-sfr": ("RED by SFR",),
-    "ie-eir": ("eircom",),
-    "ie-esb-networks": ("ESB", "PowerCheck"),
-    "ie-three": ("3 Ireland",),
-    "ie-uisce-eireann": ("Irish Water",),
-    "ie-virgin-media": ("UPC Ireland",),
-    "ie-vodafone": ("Vodafone IE",),
-    "in-delhi-power": ("Tata Power-DDL", "TPDDL", "BSES"),
-    "in-jio": ("Reliance Jio", "JioFiber"),
-    "in-tata-power-mumbai": ("Tata Power Mumbai", "TPC"),
-    "it-areti": ("Acea Areti",),
-    "it-e-distribuzione": ("Enel Distribuzione",),
-    "it-iliad": ("iliadbox",),
-    "it-tim": ("Telecom Italia", "MyTIM"),
-    "jp-kddi-au": ("au", "KDDI", "UQ mobile", "povo"),
-    "jp-kepco-td": ("関西電力送配電", "KEPCO"),
-    "jp-ntt-docomo": ("docomo", "NTTドコモ", "ahamo"),
-    "jp-ntt-east": ("NTT東日本", "フレッツ光"),
-    "jp-paypay": ("ペイペイ",),
-    "jp-softbank": ("ソフトバンク", "Y!mobile", "LINEMO"),
-    "jp-tepco-pg": ("東京電力パワーグリッド", "TEPCO"),
-    "jp-yamato-transport": ("ヤマト運輸", "Kuroneko Yamato", "宅急便"),
-    "xfinity": ("Comcast",),
-    "spectrum": ("Charter Communications",),
-    "cox": ("Cox Communications",),
-    "att": ("ATT",),
-    "att-mobile": ("ATT",),
-    "mte": ("MTE",),
-    "gcp": ("GCP",),
-    "workspace": ("G Suite",),
-    "m365": ("MS Teams", "Office 365"),
-    "aws": ("Amazon Web Services",),
-    "playstation": ("PSN",),
-    "xbox": ("Xbox Live",),
-    "steam": ("Steam Deck", "SteamDB", "Valve"),
-    "walmart-us": ("Wallmart",),
-    "walmart-ca": ("Wallmart",),
-    "bank-of-america": ("BofA", "BoA"),
-    "citi": ("Citi",),
-    "chase": ("JPMorgan",),
-    "us-bank": ("US Bank",),
-}
-LINK_LABELS = {
-    "ch-salt": "Provider status page",
-    "ch-sunrise": "Provider status page",
-    "ch-swisscom": "Provider status page",
-    "id-gopay": "Provider support",
-    "id-indihome": "Provider support",
-    "id-myrepublic": "Provider support",
-    "id-pln": "Provider support",
-    "kr-kt": "Provider diagnostics",
-    "kr-kt-notices": "Provider status page",
-    "kr-lg-uplus": "Provider status page",
-    "kr-sk-broadband": "Provider support",
-    "mx-cfe": "Provider support",
-    "mx-izzi": "Provider support",
-    "mx-telmex": "Provider support",
-    "nz-2degrees": "Provider status page",
-    "nz-one": "Provider status page",
-    "nz-spark": "Provider status page",
-    "ph-gcash": "Provider status page",
-    "ph-globe": "Provider support",
-    "pl-orange": "Provider support",
-    "se-tele2": "Provider status and support",
-    "tmobile-home": "Provider support",
-    "tr-turk-telekom": "Provider support",
-    "tr-turknet": "Provider support",
-    "za-cape-town-electricity": "Provider support",
-    "za-eskom": "Provider fault reporting",
-    "za-openserve": "Provider support",
-    "za-vuma": "Provider status page",
-    "br-cemig": "Provider maintenance notices",
-    "br-claro": "Provider support",
-    "br-nubank": "Provider support",
-    "de-dhl-paket": "Provider support",
-    "de-ing-deutschland": "Provider maintenance notices",
-    "es-movistar": "Provider support",
-    "es-orange": "Provider support",
-    "es-vodafone": "Provider support",
-    "fr-la-poste": "Provider known issues",
-    "fr-orange": "Provider support",
-    "fr-sfr": "Provider status page",
-    "ie-three": "Provider status page",
-    "ie-vodafone": "Provider status page",
-    "in-delhi-power": "Official maintenance notices",
-    "in-jio": "Provider support",
-    "it-iliad": "Provider support",
-    "it-tim": "Provider support",
-    "jp-kddi-au": "Provider status page",
-    "jp-kepco-td": "Provider status page",
-    "jp-ntt-docomo": "Provider status page",
-    "jp-ntt-east": "Provider status page",
-    "jp-paypay": "Provider status page",
-    "jp-softbank": "Provider status page",
-    "jp-yamato-transport": "Provider status page",
-    "starlink": "Provider support",
-    "facebook": "Community outage reports",
-    "instagram": "Community outage reports",
-    "youtube": "Provider known issues",
-    "outlook": "Provider status page",
-    "m365": "Provider status page",
-    "radar": "Network outage reports",
-    "steam": "Community status dashboard",
-    **dict.fromkeys(("playstation", "xbox", "roblox", "nintendo", "paypal", "lloyds", "nationwide",
-                     "natwest", "royal-mail"), "Provider status page"),
-}
+SEARCH_ALIASES = {key: tuple(names) for key, names in CATALOGUE["SEARCH_ALIASES"].items()}
+LINK_LABELS = CATALOGUE["LINK_LABELS"]
 DEFAULT_FAVOURITES = ("openai", "grok", "xfinity", "facebook", "youtube")
 SUGGESTED_FEEDS = {
     "1Password": "https://status.1password.com/",
@@ -443,7 +107,7 @@ def response_body(response):
 def fetch(url, validators=None):
     opener = urllib.request.build_opener(NoRedirect())
     conditional = conditional_headers(validators)
-    request = urllib.request.Request(url, headers={"User-Agent": "Omarchy-Service-Outages/0.1", **conditional})
+    request = urllib.request.Request(url, headers={"User-Agent": "Omarchy-Canary", **conditional})
     try:
         with opener.open(request, timeout=5) as response:
             if validators is None:
@@ -520,6 +184,8 @@ def fetch_custom_feed(url, validators=None):
         with conn.getresponse() as response:
             if response.status == 304 and conditional:
                 return None, response_validators(response.headers)
+            if response.status == 404:
+                raise FeedNotFound("Feed returned HTTP 404")
             if response.status != 200:
                 raise ValueError(f"Feed returned HTTP {response.status}")
             data = response_body(response)
@@ -576,6 +242,9 @@ def parse(source, data, kind=None):
                              "resolved" if row["status"] in ("resolved", "postmortem") else "active",
                              {"minor": 1, "major": 2, "critical": 3}.get(row["impact"], 0),
                              [component["name"] for component in components], row.get("resolved_at"))
+            started = provider_timestamp(row.get("created_at"))
+            if started:
+                event["startedAt"] = started
             ids = {component["id"] for component in components if valid_component_id(component.get("id"))}
             if ids:
                 event["componentIds"] = sorted(ids)
@@ -684,10 +353,29 @@ def read_components(source):
             choices[key] = {"id": key, "name": f"{group} · {name}" if group else name}
     return sorted(choices.values(), key=lambda item: item["name"].casefold())
 
+class FeedNotFound(ValueError):
+    pass
+
+NO_MAINTENANCE_ENDPOINT = object()
+
+def maintenance_due(entry, feed, now, force):
+    last = entry.get("attempt", float("-inf"))
+    if entry.get("missingFeed"):
+        return entry["missingFeed"] != feed or now >= last + 86400
+    return force or now >= last + MAINTENANCE_INTERVAL
+
 def read_maintenance(source):
     _, kind, feed, _ = source
     url = feed.removesuffix("incidents.json") + UPCOMING_MAINTENANCE_PATH
-    doc = json.loads((fetch_custom_feed if kind == "custom-statuspage" else fetch)(url))
+    try:
+        doc = json.loads((fetch_custom_feed if kind == "custom-statuspage" else fetch)(url))
+    except FeedNotFound:
+        return NO_MAINTENANCE_ENDPOINT
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        error.close()
+        return NO_MAINTENANCE_ENDPOINT
     rows = doc["scheduled_maintenances"]
     if not isinstance(rows, list):
         raise ValueError("Invalid maintenance schedule")
@@ -731,6 +419,7 @@ def completed_checks(tasks, timeout):
         try:
             result = function(argument)
         except urllib.error.HTTPError as error:
+            error.close()
             results.put((key, None, f"HTTP {error.code}"))
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError,
                 AttributeError, IndexError, ET.ParseError) as error:
@@ -828,6 +517,12 @@ def merge(previous, incoming, now):
             elif state == "resolved" and old and old["state"] == "active":
                 changes.append(("resolved", row))
         event = dict(row, confirmed=now)
+        if state == "active":
+            event["observedAt"] = old.get("observedAt", now) if old and old["state"] == "active" else now
+        if old and state in ("active", "resolved"):
+            for field in ("startedAt", "observedAt", "observedConnection"):
+                if field in old and (state == "resolved" or old["state"] == "active"):
+                    event.setdefault(field, old[field])
         if state == "notice":
             event["firstSeenAt"] = old.get("firstSeenAt", 0) if old else now
             if old and "publishedAt" in old:
@@ -852,7 +547,12 @@ def merge(previous, incoming, now):
     history = [row for row in events if row["state"] != "active"]
     return {"events": active[:350] + history[-600:], "checked": now, "failures": 0}, changes
 
+# Increment when the parser adds fields that require a fresh provider response.
+PARSER_VERSION = 2
+
 def cached_validators(entry, url):
+    if entry.get("parserVersion") != PARSER_VERSION:
+        return {}
     if entry.get("checked") and isinstance(entry.get("events"), list) and entry.get("validatorUrl") == url:
         validators = entry.get("validators")
         if isinstance(validators, dict):
@@ -874,7 +574,7 @@ def merge_feed(previous, result, url, now):
         validators = {**cached, **validators}
     entry, changes = merge(previous, events, now)
     if validators:
-        entry.update(validators=validators, validatorUrl=url)
+        entry.update(validators=validators, validatorUrl=url, parserVersion=PARSER_VERSION)
     return entry, changes if result.events is not None else []
 
 def refresh(state, force, commit=None, selected_only=False, reopen=False, polling=False,
@@ -915,7 +615,7 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False, pollin
     maintenance_tasks = {
         f"maintenance:{key}": key
         for key in catalog if key in selected and catalog[key][1] in STATUSPAGE_KINDS
-        and (force or now >= maintenance.get(key, {}).get("attempt", float("-inf")) + MAINTENANCE_INTERVAL)
+        and maintenance_due(maintenance.get(key, {}), catalog[key][2], now, force)
     }
     tasks.update({task: (read_maintenance, catalog[key]) for task, key in maintenance_tasks.items()})
     pending_probes = set(PROBES) if state.get("probe") else set()
@@ -947,7 +647,7 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False, pollin
 
     def apply(current):
         alerts = []
-        quiet_end = quiet_hours_end(time.time()) if current.get("quiet") else 0
+        quiet_end = quiet_hours_end(time.time(), current) if current.get("quiet") else 0
         subscriptions = set(current.get("alerts", [])) & set(state.get("alerts", []))
         if due or state.get("probe"):
             current.setdefault("fullAttempt", current.get("attempt", 0))
@@ -956,6 +656,7 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False, pollin
                 current["fullAttempt"] = now
         if due:
             current["allFeedsFailed"] = all_failed
+            current["failedBatchAt"] = now if all_failed else 0
             current["failedBatchSize"] = len(due) if all_failed else 0
         current_catalog = source_catalog(current)
         for key in maintenance_tasks.values():
@@ -964,7 +665,11 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False, pollin
             entry = current.setdefault("maintenance", {}).setdefault(key, {})
             entry["attempt"] = now
             result = maintenance_results.get(key)
-            if result is not None:
+            entry.pop("missingFeed", None)
+            if result is NO_MAINTENANCE_ENDPOINT:
+                entry["missingFeed"] = catalog[key][2]
+                entry.pop("windows", None)
+            elif result is not None:
                 entry.update(checked=now, windows=result)
             elif now - entry.get("checked", 0) > MAINTENANCE_MAX_AGE:
                 entry.pop("windows", None)
@@ -986,6 +691,9 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False, pollin
                 delay = POLL_INTERVAL if retry_next_poll else min(
                     1800, POLL_INTERVAL * 2 ** min(backoff_failures - 1, 3))
                 entry["retry"] = now + delay
+            for event in entry.get("events", []):
+                if event.get("observedAt") == now:
+                    event["observedConnection"] = "reachable" if reachable else "unverified"
             current_sources[key] = entry
             if key in subscriptions and changes:
                 components = set(current.get("alertComponents", {}).get(key, []))
@@ -994,7 +702,8 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False, pollin
                             or components.intersection(event["componentIds"])]
                 if matching:
                     if quiet_end:
-                        record_quiet_changes(current, quiet_end, key, matching)
+                        if current.get("digest", True):
+                            record_quiet_changes(current, quiet_end, key, matching)
                     else:
                         alerts.append((current_catalog[key][0], current_catalog[key][3], matching))
         if current.get("probe") and state.get("probe"):
@@ -1103,6 +812,7 @@ def view(state):
                          healthKnown=check_succeeded and not notice_only,
                          kind="feed", sourceLabel="Canary alerts", aliases=SEARCH_ALIASES.get(key, ()),
                          supportsComponents=kind in STATUSPAGE_KINDS,
+                         noComponentLabels=bool(events) and not any(e.get("componentIds") for e in events),
                          alertComponents=state.get("alertComponents", {}).get(key, []),
                          category="Custom services" if key in custom else CATEGORY_BY_ID.get(key, "Apps & cloud"),
                          custom=key in custom, favourite=key in favourites,
@@ -1131,6 +841,8 @@ def view(state):
     suggested_feeds = [dict(name=name, url=url) for name, url in SUGGESTED_FEEDS.items()
                        if statuspage_endpoint(url) not in installed_feeds]
     return dict(rows=rows, revision=state.get("revision", 0),
+                groups=state.get("groups", {}), quietStart=state.get("quietStart", 1320),
+                quietEnd=state.get("quietEnd", 480), digest=state.get("digest", True),
                 suggestedFeeds=suggested_feeds,
                 regionalOutageLinks=regional_outage_links(country),
                 upcomingMaintenance=sorted(upcoming, key=lambda window: window["start"])[:20],
@@ -1145,7 +857,8 @@ def view(state):
                 quiet=state.get("quiet", False), snooze=state.get("snooze", 0) > now,
                 snoozeUntil=state.get("snooze", 0),
                 attempt=state.get("attempt", 0), allFeedsFailed=state.get("allFeedsFailed", False),
-                failedBatchSize=state.get("failedBatchSize", 0))
+                failedBatchSize=state.get("failedBatchSize", 0),
+                failedBatchAt=state.get("failedBatchAt", state.get("attempt", 0)))
 
 def save(state):
     state["revision"] = state.get("revision", 0) + 1
@@ -1196,7 +909,30 @@ def send_notification(title, body, actions=(), *, session=None, replace=0, low=F
     value = result.stdout.strip()
     return int(value) if result.returncode == 0 and value.isdecimal() else None
 
-def notify_incidents(alerts, references, session):
+def grouped_incidents(state, references, replace, updates):
+    """Find other incidents sharing this toast, including any awaiting confirmation."""
+    changed = {update[0] for update in updates}
+    siblings = {key for key, value in references.items() if value == replace and key not in changed}
+    remaining = {}
+    if not siblings:
+        return remaining
+    now = time.time()
+    catalog = source_catalog(state)
+    for key in state.get("alerts", []):
+        if key not in catalog:
+            continue
+        source = state.get("sources", {}).get(key, {})
+        checked = source.get("checked", 0)
+        fresh = not source.get("failures") and 0 < checked <= now <= checked + 900
+        for event in source.get("events", []):
+            if event["state"] != "active":
+                continue
+            ref = json.dumps([catalog[key][3], event["id"]])
+            if ref in siblings:
+                remaining[ref] = fresh and event.get("confirmed", checked) == checked
+    return remaining
+
+def notify_incidents(alerts, references, session, state=None):
     labels = {"active": "incident reported", "notice": "new notice", "escalated": "impact increased", "resolved": "resolved"}
     replacements = {}
     new_updates = []
@@ -1217,6 +953,7 @@ def notify_incidents(alerts, references, session):
         groups.extend((0, [update]) for update in new_updates)
 
     for replace, updates in groups:
+        others = grouped_incidents(state, references, replace, updates) if replace and state else {}
         _, name, _, change, event = updates[0]
         if len(updates) == 1:
             label = labels[change]
@@ -1248,24 +985,51 @@ def notify_incidents(alerts, references, session):
             actions = actions[:2] + [{"label": "Open Canary",
                                      "argv": ["omarchy-shell", "shaggyrs6.service-outages", "show"]}]
 
+        if others:
+            active = sum(others.values())
+            pending = len(others) - active
+            summary = []
+            if active:
+                summary.append(f"{active} other incident" + ("s" if active != 1 else "") + " still active")
+            if pending:
+                summary.append(f"{pending} awaiting confirmation")
+            if len(updates) > 1:
+                lines = [f"{sum(item[3] == 'resolved' for item in updates)} resolved · "
+                         f"{sum(item[3] == 'escalated' for item in updates)} escalated"]
+            lines = [lines[0], " · ".join(summary)]
+            actions = actions[:2] + [{"label": "Open Canary",
+                                     "argv": ["omarchy-shell", "shaggyrs6.service-outages", "show"]}]
+
+        if state and state.get("groups"):
+            urls = {update[2] for update in updates}
+            impacted = {key for key, source in source_catalog(state).items() if source[3] in urls}
+            names = [name for name, ids in state["groups"].items() if impacted.intersection(ids)]
+            if names:
+                lines[0] = clean(", ".join(names) + " · " + lines[0], 80)
         notification_id = send_notification(
             title, "\n".join(lines), actions, session=session, replace=replace,
             low=all(update[3] == "resolved" for update in updates),
         )
         if notification_id:
+            # The daemon can issue a new ID if the original notification expired.
+            for ref in others:
+                references[ref] = notification_id
             for key, _, _, change, _ in updates:
                 references.pop(key, None)
                 if session and change in ("active", "escalated"):
                     references[key] = notification_id
 
-def quiet_hours_end(now):
+def quiet_hours_end(now, state=None):
+    state = state or {}
+    start, end = state.get("quietStart", 1320), state.get("quietEnd", 480)
     local = dt.datetime.fromtimestamp(now)
-    if 8 <= local.hour < 22:
+    minute = local.hour * 60 + local.minute
+    if (minute - start) % 1440 >= (end - start) % 1440:
         return 0
-    morning = local.replace(hour=8, minute=0, second=0, microsecond=0)
-    if local.hour >= 22:
-        morning += dt.timedelta(days=1)
-    return morning.timestamp()
+    finish = local.replace(hour=end // 60, minute=end % 60, second=0, microsecond=0)
+    if minute >= end:
+        finish += dt.timedelta(days=1)
+    return finish.timestamp()
 
 def record_quiet_changes(state, until, key, changes):
     started = sum(change == "active" for change, _ in changes)
@@ -1284,9 +1048,10 @@ def take_quiet_digest(now):
         digest = state.get("quietDigest")
         if not digest or now < digest["until"]:
             return None
-        local = dt.datetime.fromtimestamp(now)
-        morning = dt.datetime.fromtimestamp(digest["until"])
-        current = state.get("quiet") and local.date() == morning.date() and 8 <= local.hour < 22
+        daytime = (state.get("quietStart", 1320) - state.get("quietEnd", 480)) % 1440
+        end = dt.datetime.fromtimestamp(digest["until"])
+        expires = (end + dt.timedelta(minutes=daytime)).timestamp()
+        current = state.get("quiet") and state.get("digest", True) and now < expires and not quiet_hours_end(now, state)
         if current and state.get("snooze", 0) > now:
             return None
         # Claim the digest before delivery so a restart cannot send it twice.
@@ -1314,10 +1079,10 @@ def send_quiet_digest(now):
         )
     except (OSError, subprocess.SubprocessError):
         diagnostic("quiet hours digest", "notification delivery failed")
-        return
+        delivered = False
     if not delivered:
         with locked_state() as state:
-            if state.get("quiet") and not state.get("quietDigest"):
+            if state.get("quiet") and state.get("digest", True) and not state.get("quietDigest"):
                 state["quietDigest"] = digest
                 save(state)
 
@@ -1367,13 +1132,13 @@ def run_refresh(command, network="unknown"):
         now = time.time()
         if state.get("quietDigest") and now >= state["quietDigest"]["until"]:
             send_quiet_digest(now)
-        muted = state.get("snooze", 0) > now or (state.get("quiet") and quiet_hours_end(now))
+        muted = state.get("snooze", 0) > now or (state.get("quiet") and quiet_hours_end(now, state))
         if alerts and not muted:
             session = notification_session()
             previous_refs = state.get("notificationRefs", {})
             refs = dict(previous_refs) if session and state.get("notificationSession") == session else {}
             try:
-                notify_incidents(alerts, refs, session)
+                notify_incidents(alerts, refs, session, state)
             except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError):
                 pass
             if session and (refs != previous_refs or session != state.get("notificationSession")):
@@ -1383,8 +1148,137 @@ def run_refresh(command, network="unknown"):
                     save(current)
     return read_state()
 
+def discover(url):
+    host = urlsplit(service_url(url)).hostname.removeprefix("www.")
+    if "." not in host or ":" in host or host.replace(".", "").isdigit():
+        raise ValueError("Enter the service’s public website.")
+    for name, _, _, page in SOURCES.values():
+        if host in (urlsplit(page).hostname.removeprefix("status."), urlsplit(page).hostname.removeprefix("www.")):
+            return {"candidate": page, "candidateName": name}
+    aliases = {"chatgpt.com": "openai", "github.com": "github", "discord.com": "discord",
+               "cloudflare.com": "cloudflare", "reddit.com": "reddit", "slack.com": "slack",
+               "zoom.us": "zoom", "epicgames.com": "epic", "twitch.tv": "twitch"}
+    if host in aliases:
+        name, _, _, page = SOURCES[aliases[host]]
+        return {"candidate": page, "candidateName": name}
+    known = {"docker.com": "Docker", "notion.so": "Notion", "notion.com": "Notion",
+             "shopify.com": "Shopify", "dropbox.com": "Dropbox"}
+    page = SUGGESTED_FEEDS.get(known.get(host), "https://status." + host + "/")
+    if host.startswith("status."):
+        page = "https://" + host + "/"
+    result = next((value for _, value in completed_checks(
+        {"discovery": (read_custom_feed, statuspage_endpoint(page))}, 7)), None)
+    if result is None:
+        raise ValueError("No compatible feed found. You can still save the original link.")
+    return {"candidate": page, "candidateName": known.get(host, host)}
+
+
+def history_for(state, key):
+    now = time.time()
+    data = state.get("sources", {}).get(key, {})
+    rows = []
+    for event in data.get("events", []):
+        start = event.get("startedAt")
+        seen = event.get("observedAt")
+        resolved = event.get("resolvedAt") or event.get("recoverySeenAt")
+        last = resolved or event.get("unlistedAt") or seen or start
+        if not last or last < now - 30 * 86400 or event["state"] == "notice":
+            continue
+        status = event["state"]
+        if status == "active" and (data.get("failures") or now - data.get("checked", 0) > 900
+                                   or event.get("confirmed") != data.get("checked")):
+            status = "awaiting confirmation"
+        rows.append(dict(title=event["title"], status=status, start=start, seen=seen, end=resolved,
+                         providerEnd=bool(event.get("resolvedAt")), scope=event.get("scope", []),
+                         connection=event.get("observedConnection"), last=last))
+    return sorted(rows, key=lambda row: row["last"], reverse=True)[:100]
+
+
+def preference_command(args):
+    command = args[0]
+    if command == "discover":
+        return discover(args[1])
+    if command == "history":
+        return {"history": history_for(read_state(), args[1]), "serviceId": args[1]}
+    if command == "qr":
+        url = service_url(args[1])
+        image = subprocess.run(["qrencode", "-t", "PNG", "-s", "6", "-o", "-", "--", url],
+                               check=True, capture_output=True, timeout=4).stdout
+        return {"qr": "data:image/png;base64," + base64.b64encode(image).decode(), "url": url}
+    if command == "export":
+        state = read_state()
+        settings = portable.preferences(state, favourite_ids(state))
+        return {"exported": portable.export(settings, args[1])}
+    if command in ("preview-import", "import"):
+        settings, checksum = portable.load(args[1], COUNTRIES, LINKS, SOURCES, service_url,
+                                           statuspage_endpoint, valid_component_id)
+        if command == "preview-import":
+            return {"preview": {"checksum": checksum, "country": COUNTRIES[settings["country"]],
+                                "alerts": len(settings["alerts"]), "favourites": len(settings["favourites"]),
+                                "custom": [entry["url"] for entry in settings["custom"].values()],
+                                "background": settings["background"], "probe": settings["probe"]}}
+        if args[2] != checksum:
+            raise ValueError("The file changed. Preview it again.")
+    with locked_state() as state:
+        if command == "import":
+            existing = state.get("custom", {})
+            for key, entry in settings["custom"].items():
+                if key in existing and existing[key] != entry:
+                    raise ValueError("A custom service has changed. Review the conflicting settings.")
+            settings["custom"] = {**existing, **settings["custom"]}
+            if len(settings["custom"]) > 500:
+                raise ValueError("Import would exceed 500 custom services.")
+            for key in set(settings["alerts"]) - set(state.get("alerts", [])):
+                if key in state.get("sources", {}):
+                    state["sources"][key]["baselinePending"] = True
+            state.update(settings)
+            for key in ("notificationRefs", "quietDigest", "connectionChecked", "connectionReason", "connection"):
+                state.pop(key, None)
+        elif command == "schedule":
+            def minutes(value):
+                if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+                    raise ValueError("Use 24-hour times such as 22:00 and 08:00.")
+                return int(value[:2]) * 60 + int(value[3:])
+            start, end = map(minutes, args[1:3])
+            if start == end:
+                raise ValueError("Choose different start and end times.")
+            if (start, end) != (state.get("quietStart", 1320), state.get("quietEnd", 480)):
+                state.update(quietStart=start, quietEnd=end)
+                state.pop("quietDigest", None)
+        elif command == "group":
+            old, name = args[1], clean(args[2], 40)
+            groups = state.setdefault("groups", {})
+            if old and old not in groups:
+                raise ValueError("This group has changed. Open it again.")
+            if not name and args[3:]:
+                raise ValueError("Name your group.")
+            if name != old and name in groups:
+                raise ValueError("That group name is already in use.")
+            groups.pop(old, None)
+            if name:
+                groups[name] = args[3:]
+            elif not old:
+                raise ValueError("Name your group.")
+            portable.validate_groups(groups, set(SOURCES) | set(LINKS) | set(state.get("custom", {})))
+        save(state)
+    return view(state)
+
+
 def run_command(args):
     command = args[0]
+    if command in ("preview-import", "import", "export", "group", "schedule", "history", "qr", "discover"):
+        STATE.mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            result = preference_command(args)
+        except (KeyError, TypeError, ValueError, IndexError, AttributeError, RecursionError, OSError, subprocess.SubprocessError) as error:
+            message = "Could not complete this action. Check the file or selection."
+            if type(error) is ValueError:
+                message = str(error)
+            elif command == "qr":
+                message = "QR code unavailable. Check that qrencode is installed."
+            result = {"inputError": message}
+        print(json.dumps(result))
+        return
     if command == "components":
         key = args[1]
         source = source_catalog(read_state()).get(key)
@@ -1443,9 +1337,9 @@ def run_command(args):
 
     added = None
     with locked_state() as state:
-        if command in ("background", "probe", "quiet", "showAll"):
+        if command in ("background", "probe", "quiet", "showAll", "digest"):
             state[command] = args[1] == "true"
-            if command == "quiet" and not state[command]:
+            if command in ("quiet", "digest") and not state[command]:
                 state.pop("quietDigest", None)
             if command == "probe" and not state[command]:
                 state["connection"] = "unchecked"
@@ -1462,6 +1356,11 @@ def run_command(args):
                 state.get("maintenance", {}).pop(key, None)
                 state.get("alertComponents", {}).pop(key, None)
                 state.get("quietDigest", {}).get("services", {}).pop(key, None)
+                for name, members in list(state.get("groups", {}).items()):
+                    if key in members:
+                        members.remove(key)
+                        if not members:
+                            del state["groups"][name]
                 del state["custom"][key]
         elif command == "alert-components":
             key = args[1]
