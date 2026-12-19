@@ -20,7 +20,25 @@ Select **Check for updates** in Settings to compare your installed version with 
 
 Set **Quiet hours** in Settings using local 24-hour times. The default is 22:00 to 08:00. Daytime schedules also work. Turn on **Send a digest after quiet hours** for one summary of incident starts and explicit recoveries seen during the quiet window. A manual pause delays delivery until a check before the next quiet window.
 
+## Internet health
+
+Open **Health** and enable **Record connection history** to start a local log. With background checks enabled, Canary observes NetworkManager changes even when the panel is closed. Otherwise recording is limited to time in the panel. Enable **Connection and recovery alerts** separately to receive desktop updates. Global pauses and quiet hours apply.
+
+Choose **7 days** or **30 days**. Observed time excludes unknown connectivity, long sampling gaps, shell restarts and detected sleep. The figures estimate interruptions seen from this PC. A captive portal, limited access or a failed DNS check can interrupt access without establishing the cause. The panel lists the latest 30 affected intervals. Export CSV writes the full selected window with local timestamps, offsets and durations in seconds. Up to 4,000 intervals are retained locally. With the extra check enabled, matching probe failures help explain simultaneous feed failures.
+
+## Personal monitors
+
+Open **Monitors** and enter a name and one address. **Save and check** starts a manual check. Background checks run about every five minutes when enabled. Each monitor has its own alert switch, initially off. A successful check establishes a baseline. Two consecutive failed checks can trigger an alert, followed by one recovery when the target responds again. Use **Remove** twice to stop and forget a monitor.
+
+- **Website** checks a public HTTPS address on port 443. Use the final URL without credentials, queries or fragments. Canary checks response headers, keeps certificate verification on and follows no redirects. A redirect is inconclusive. A failure describes what this PC observed.
+- **Device** sends one ping to a private IPv4 address you specify. Devices can block ping. The same address may refer to different hardware on another network. Remove the monitor before changing networks if needed.
+
+Personal targets and connection history stay on this PC and are excluded from portable settings. The bird continues to represent subscribed service feeds. Use the Monitors page for personal results.
+
 ## Personalise Canary
+
+- Use a feed’s **⋯** menu to refresh it individually, copy incident details or pause that service’s alerts for 15 minutes, one hour or four hours. Checks and the bird continue while alerts are paused. Use the same menu to resume early.
+- **Groups** suggests activities when two or more favourites or subscriptions match. Review the selection and name before saving.
 
 - **Groups** lets you organise favourites and subscriptions around activities such as work or gaming. Choose **New group**, name it, select services and save. A service can belong to several groups. The panel names groups affected by current incidents and desktop alerts include group names. Adding a member keeps its existing alert choice. Manual links can be opened from the group.
 - In **Add a service**, filter by **Automatic alerts** or **Manual links**. In **Add my own service**, enter the website and choose **Find a status feed**. Canary uses known addresses or checks a public HTTPS Statuspage endpoint under the site's status subdomain. Review the suggested address, choose **Use this address**, then save. Subscriptions are opt-in.
@@ -56,7 +74,7 @@ Most alert choices are whole provider feeds. Grok Bot is filtered to its labelle
 
 Incident notifications put the service and change in the title, with up to two short lines below. Escalations and explicit recoveries update the original notification when it is still available. Three or more new updates in the same check are grouped. Recovery and test notifications use low urgency.
 
-Local data lives in `$XDG_STATE_HOME/omarchy-service-outages` or `~/.local/state/omarchy-service-outages`. Canary uses Python 3, `notify-send` and NetworkManager. QR codes require `qrencode`.
+Local data lives in `$XDG_STATE_HOME/omarchy-service-outages` or `~/.local/state/omarchy-service-outages`. Canary uses Python 3, `notify-send` and NetworkManager. QR codes require `qrencode`, incident copying uses `wl-copy` and device monitoring uses `ping`.
 
 ## Install on Omarchy
 
@@ -71,6 +89,18 @@ For an existing Git-managed installation, run `omarchy plugin update shaggyrs6.s
 To disable the widget, run `omarchy plugin disable shaggyrs6.service-outages`.
 
 ## Screenshots
+
+### v0.7.0 · Internet health and personal monitoring
+
+These Quickshell examples use sample incidents, connection history and device addresses.
+
+| Internet health | Personal monitors |
+| --- | --- |
+| ![Observed interruptions and export](screenshots/v0.7.0/health.png) | ![Website and local device checks](screenshots/v0.7.0/monitors.png) |
+
+[Main panel](screenshots/v0.7.0/favourites.png) · [DNS diagnosis](screenshots/v0.7.0/diagnosis.png) · [Website setup](screenshots/v0.7.0/website.png) · [Device setup](screenshots/v0.7.0/device.png) · [Service pauses](screenshots/v0.7.0/pause-feed.png) · [Suggested groups](screenshots/v0.7.0/groups.png)
+
+### Earlier features
 
 The following v0.5.1 examples use sample incidents and settings.
 

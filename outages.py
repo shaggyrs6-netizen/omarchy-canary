@@ -27,6 +27,7 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
+import monitoring
 import portable
 
 SOURCES = {
@@ -151,13 +152,8 @@ def statuspage_endpoint(url):
         return None
     return urlunsplit(("https", page.netloc, "/api/v2/incidents.json", "", ""))
 
-def fetch_custom_feed(url, validators=None):
-    """Use public HTTPS only, with no proxies, redirects or second DNS lookup."""
-    endpoint = urlsplit(url)
-    feed = statuspage_endpoint(url)
-    if not feed or url not in (feed, feed.removesuffix("incidents.json") + "components.json",
-                                feed.removesuffix("incidents.json") + UPCOMING_MAINTENANCE_PATH):
-        raise ValueError("Unsupported feed address")
+@contextlib.contextmanager
+def public_connection(endpoint):
     addresses = socket.getaddrinfo(endpoint.hostname, 443, type=socket.SOCK_STREAM)
     for _, _, _, _, sockaddr in addresses:
         address = ipaddress.ip_address(sockaddr[0])
@@ -177,6 +173,16 @@ def fetch_custom_feed(url, validators=None):
                 break
         if conn.sock is None:
             raise OSError("Could not connect to public feed")
+        yield conn
+
+def fetch_custom_feed(url, validators=None):
+    """Use public HTTPS only, with no proxies, redirects or second DNS lookup."""
+    endpoint = urlsplit(url)
+    feed = statuspage_endpoint(url)
+    if not feed or url not in (feed, feed.removesuffix("incidents.json") + "components.json",
+                                feed.removesuffix("incidents.json") + UPCOMING_MAINTENANCE_PATH):
+        raise ValueError("Unsupported feed address")
+    with public_connection(endpoint) as conn:
         conditional = conditional_headers(validators)
         conn.request("GET", endpoint.path, headers={
             "User-Agent": "Omarchy-Canary", "Accept": "application/json", **conditional,
@@ -578,7 +584,7 @@ def merge_feed(previous, result, url, now):
     return entry, changes if result.events is not None else []
 
 def refresh(state, force, commit=None, selected_only=False, reopen=False, polling=False,
-            reconnect=False, network_limited=False):
+            reconnect=False, network_limited=False, only=None):
     now = time.time()
     sources = state.get("sources", {})
     catalog = source_catalog(state)
@@ -586,6 +592,12 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False, pollin
     country = state.get("country", "US")
     eligible = [key for key in catalog if key in selected or (
         key in SOURCES and not selected_only and SOURCE_COUNTRIES.get(key, country) == country)]
+    if only is not None:
+        if only not in catalog:
+            raise ValueError("This feed is no longer available.")
+        if now - sources.get(only, {}).get("checked", 0) < 5:
+            raise ValueError("This feed was checked in the last five seconds.")
+        eligible = [only]
     # Retry a complete failure on an explicit open. An individual failing feed keeps its backoff.
     retry_batch = reopen and eligible and (state.get("allFeedsFailed")
                                           or all(sources.get(key, {}).get("failures") for key in eligible))
@@ -595,13 +607,13 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False, pollin
         interval = REOPEN_RETRY_INTERVAL
     elif not selected_only and not (force or reconnect):
         last_attempt = state.get("fullAttempt", last_attempt)
-    if now - last_attempt < interval:
+    if only is None and now - last_attempt < interval:
         return []
     retry_clock = now + (POLL_RETRY_SLACK if polling else 0)
     due = []
     for key in eligible:
         entry = sources.get(key, {})
-        if force or retry_batch or retry_clock >= entry.get("retry", 0) or (
+        if only or force or retry_batch or retry_clock >= entry.get("retry", 0) or (
             reconnect and entry.get("retryAfterConnection")
         ):
             due.append(key)
@@ -614,11 +626,11 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False, pollin
     maintenance = state.get("maintenance", {})
     maintenance_tasks = {
         f"maintenance:{key}": key
-        for key in catalog if key in selected and catalog[key][1] in STATUSPAGE_KINDS
+        for key in catalog if only is None and key in selected and catalog[key][1] in STATUSPAGE_KINDS
         and maintenance_due(maintenance.get(key, {}), catalog[key][2], now, force)
     }
     tasks.update({task: (read_maintenance, catalog[key]) for task, key in maintenance_tasks.items()})
-    pending_probes = set(PROBES) if state.get("probe") else set()
+    pending_probes = set(PROBES) if not only and state.get("probe") else set()
     tasks.update({key: (probe, PROBES[key]) for key in pending_probes})
     if not tasks:
         return []
@@ -649,12 +661,12 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False, pollin
         alerts = []
         quiet_end = quiet_hours_end(time.time(), current) if current.get("quiet") else 0
         subscriptions = set(current.get("alerts", [])) & set(state.get("alerts", []))
-        if due or state.get("probe"):
+        if not only and (due or state.get("probe")):
             current.setdefault("fullAttempt", current.get("attempt", 0))
             current["attempt"] = now
             if not selected_only:
                 current["fullAttempt"] = now
-        if due:
+        if due and not only:
             current["allFeedsFailed"] = all_failed
             current["failedBatchAt"] = now if all_failed else 0
             current["failedBatchSize"] = len(due) if all_failed else 0
@@ -695,7 +707,7 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False, pollin
                 if event.get("observedAt") == now:
                     event["observedConnection"] = "reachable" if reachable else "unverified"
             current_sources[key] = entry
-            if key in subscriptions and changes:
+            if key in subscriptions and changes and current.get("servicePauses", {}).get(key, 0) <= time.time():
                 components = set(current.get("alertComponents", {}).get(key, []))
                 matching = [(change, event) for change, event in changes
                             if not components or not event.get("componentIds")
@@ -706,7 +718,7 @@ def refresh(state, force, commit=None, selected_only=False, reopen=False, pollin
                             record_quiet_changes(current, quiet_end, key, matching)
                     else:
                         alerts.append((current_catalog[key][0], current_catalog[key][3], matching))
-        if current.get("probe") and state.get("probe"):
+        if not only and current.get("probe") and state.get("probe"):
             record_connection(current, reachable, probe_results, now)
             if pending_probes and not reachable:
                 diagnostic("connection", "refresh deadline exceeded")
@@ -808,6 +820,7 @@ def view(state):
         notice_only = kind == "notices"
         rows.append(dict(id=key, name=name, url=url, status=status, checked=checked,
                          active=bool(fresh_active), cachedActive=bool(active), missingActive=bool(stale_active), alert=key in state.get("alerts", []),
+                         pausedUntil=state.get("servicePauses", {}).get(key, 0),
                          noticeOnly=notice_only, checkSucceeded=check_succeeded,
                          healthKnown=check_succeeded and not notice_only,
                          kind="feed", sourceLabel="Canary alerts", aliases=SEARCH_ALIASES.get(key, ()),
@@ -841,6 +854,9 @@ def view(state):
     suggested_feeds = [dict(name=name, url=url) for name, url in SUGGESTED_FEEDS.items()
                        if statuspage_endpoint(url) not in installed_feeds]
     return dict(rows=rows, revision=state.get("revision", 0),
+                recordHealth=state.get("recordHealth", False), connectionAlerts=state.get("connectionAlerts", False),
+                health={str(days): monitoring.report(state, days, now) for days in (7, 30)},
+                targets=[dict(target, id=key) for key, target in state.get("targets", {}).items()],
                 groups=state.get("groups", {}), quietStart=state.get("quietStart", 1320),
                 quietEnd=state.get("quietEnd", 480), digest=state.get("digest", True),
                 suggestedFeeds=suggested_feeds,
@@ -1112,11 +1128,13 @@ def commit_refresh(apply):
         save(state)
         return alerts
 
-def run_refresh(command, network="unknown"):
+def run_refresh(command, network="unknown", only=None):
     with (STATE / "refresh.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if only:
+                raise ValueError("A check is already running. Try again shortly.")
             return read_state()
         state = read_state()
         background = command in ("poll", "reconnect")
@@ -1127,10 +1145,10 @@ def run_refresh(command, network="unknown"):
             alerts = refresh(state, command == "refresh", commit_refresh,
                              selected_only=background and not state.get("showAll"),
                              reopen=command == "open", polling=command == "poll",
-                             reconnect=command == "reconnect", network_limited=network == "limited")
+                             reconnect=command == "reconnect", network_limited=network == "limited", only=only)
             state = read_state()
         now = time.time()
-        if state.get("quietDigest") and now >= state["quietDigest"]["until"]:
+        if not only and state.get("quietDigest") and now >= state["quietDigest"]["until"]:
             send_quiet_digest(now)
         muted = state.get("snooze", 0) > now or (state.get("quiet") and quiet_hours_end(now, state))
         if alerts and not muted:
@@ -1192,6 +1210,161 @@ def history_for(state, key):
                          providerEnd=bool(event.get("resolvedAt")), scope=event.get("scope", []),
                          connection=event.get("observedConnection"), last=last))
     return sorted(rows, key=lambda row: row["last"], reverse=True)[:100]
+
+
+def check_website(address):
+    url = monitoring.target_address("website", address, service_url)
+    endpoint = urlsplit(url)
+    try:
+        with public_connection(endpoint) as conn:
+            conn.request("GET", endpoint.path, headers={"User-Agent": "Omarchy-Canary"})
+            with conn.getresponse() as response:
+                if 200 <= response.status < 300:
+                    return "Responding"
+                if 300 <= response.status < 400:
+                    return "Redirect received"
+                return f"HTTP {response.status}"
+    except ValueError:
+        return "Unverified"
+    except (OSError, http.client.HTTPException):
+        return "HTTPS check failed"
+
+
+def check_target(target):
+    if target["kind"] == "device":
+        return monitoring.ping(target["address"])
+    return check_website(target["address"])
+
+
+def monitor_update(args):
+    command, network, session = args[:3]
+    snapshot = read_state()
+    now = time.time()
+    targets = snapshot.get("targets", {})
+    single = args[3] if command == "check-target" else None
+    if single and single not in targets:
+        raise ValueError("This monitor was removed.")
+    automatic = command == "monitor-poll"
+    if automatic and not snapshot.get("background"):
+        return view(snapshot)
+    tasks = {}
+    results = {}
+    online = monitoring.diagnosis(snapshot, network, now) == "full"
+    if command != "observe":
+        for key, target in targets.items():
+            if single and key != single:
+                continue
+            if now - target.get("checked", 0) < (270 if automatic else 5):
+                continue
+            if target["kind"] == "website" and not online:
+                results[key] = "Connection unavailable"
+            elif target["kind"] == "device" and network in ("none", "portal"):
+                results[key] = "Connection unavailable"
+            else:
+                tasks[key] = (check_target, target)
+    if tasks:
+        done = dict(completed_checks(tasks, 8))
+        for key in tasks:
+            results[key] = done.get(key) or "Unverified"
+    notifications = []
+    with locked_state() as state:
+        if automatic and not state.get("background"):
+            return view(state)
+        if command == "observe" and state.get("recordHealth"):
+            state["monitorSession"] = session
+            event = monitoring.observe(state, network, time.time(), time.monotonic())
+            if event and state.get("connectionAlerts"):
+                notifications.append(event)
+        for key, result in results.items():
+            target = state.get("targets", {}).get(key)
+            if target is None or target["address"] != targets[key]["address"]:
+                continue
+            if target.get("checked") != targets[key].get("checked"):
+                continue
+            event = monitoring.update_target(target, result, now)
+            if event and targets[key].get("alert"):
+                notifications.append(event)
+        if results or (command == "observe" and state.get("recordHealth")):
+            save(state)
+    if state.get("snooze", 0) <= now and not (state.get("quiet") and quiet_hours_end(now, state)):
+        if len(notifications) > 1:
+            names = ", ".join(name for name, _ in notifications)
+            notifications = [(f"{len(notifications)} personal monitors changed", names)]
+        for title, body in notifications:
+            try:
+                send_notification(clean(title, 70), clean(body, 100))
+            except (OSError, subprocess.SubprocessError):
+                diagnostic("monitor", "notification delivery failed")
+    return view(state)
+
+
+def monitor_action(args):
+    command = args[0]
+    if command == "observe":
+        return monitor_update(args)
+    if command in ("monitor-poll", "check-target", "check-targets"):
+        with (STATE / "targets.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if command == "monitor-poll":
+                    return view(read_state())
+                raise ValueError("A personal check is already running. Try again shortly.") from None
+            return monitor_update(args)
+    if command == "health-export":
+        summary = monitoring.report(read_state(), int(args[1]), time.time())
+        return {"reportPath": monitoring.export_report(summary, args[2])}
+    if command == "refresh-one":
+        key = args[1]
+        if key not in source_catalog(read_state()):
+            raise ValueError("This service has no status feed.")
+        return view(run_refresh(command, only=key))
+    if command == "copy-incident":
+        row = next((item for item in view(read_state())["rows"] if item["id"] == args[1]), None)
+        if not row or not row["details"]:
+            raise ValueError("No incident details available.")
+        lines = [row["name"], row["status"]]
+        for detail in row["details"]:
+            lines.append(detail["title"])
+            if detail["confirmed"]:
+                lines.append("Last reported " + dt.datetime.fromtimestamp(detail["confirmed"]).astimezone().isoformat(timespec="minutes"))
+        lines.append(row["url"])
+        subprocess.run(["wl-copy", "--type", "text/plain"], input="\n".join(lines), text=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=True)
+        return {"copied": True}
+    with locked_state() as state:
+        if command == "snooze-service":
+            key, minutes = args[1], int(args[2])
+            if key not in state.get("alerts", []) or minutes not in (0, 15, 60, 240):
+                raise ValueError("Choose a subscribed feed and a valid pause.")
+            pauses = state.setdefault("servicePauses", {})
+            if minutes:
+                pauses[key] = time.time() + 60 * minutes
+            else:
+                pauses.pop(key, None)
+        elif command == "add-target":
+            kind, name = args[1], clean(args[2], 60)
+            address = monitoring.target_address(kind, args[3], service_url)
+            targets = state.setdefault("targets", {})
+            if not name or len(targets) >= 20:
+                raise ValueError("Enter a name. Up to 20 personal monitors are supported.")
+            if any(item["address"] == address for item in targets.values()):
+                raise ValueError("That address is already monitored.")
+            added = uuid4().hex
+            targets[added] = dict(kind=kind, name=name, address=address, alert=False)
+        elif command in ("remove-target", "target-alert"):
+            targets = state.get("targets", {})
+            if args[1] not in targets:
+                raise ValueError("This monitor was removed.")
+            if command == "remove-target":
+                targets.pop(args[1])
+            else:
+                targets[args[1]]["alert"] = args[2] == "true"
+        save(state)
+    result = view(state)
+    if command == "add-target":
+        result["addedTarget"] = added
+    return result
 
 
 def preference_command(args):
@@ -1266,10 +1439,12 @@ def preference_command(args):
 
 def run_command(args):
     command = args[0]
-    if command in ("preview-import", "import", "export", "group", "schedule", "history", "qr", "discover"):
+    monitor_commands = ("observe", "monitor-poll", "check-target", "check-targets", "add-target",
+                        "target-alert", "remove-target", "health-export", "refresh-one", "snooze-service", "copy-incident")
+    if command in monitor_commands or command in ("preview-import", "import", "export", "group", "schedule", "history", "qr", "discover"):
         STATE.mkdir(parents=True, mode=0o700, exist_ok=True)
         try:
-            result = preference_command(args)
+            result = monitor_action(args) if command in monitor_commands else preference_command(args)
         except (KeyError, TypeError, ValueError, IndexError, AttributeError, RecursionError, OSError, subprocess.SubprocessError) as error:
             message = "Could not complete this action. Check the file or selection."
             if type(error) is ValueError:
@@ -1337,8 +1512,13 @@ def run_command(args):
 
     added = None
     with locked_state() as state:
-        if command in ("background", "probe", "quiet", "showAll", "digest"):
+        if command in ("background", "probe", "quiet", "showAll", "digest", "recordHealth", "connectionAlerts"):
             state[command] = args[1] == "true"
+            if command in ("recordHealth", "background") and not state[command] and state.get("connectionLog"):
+                state.pop("monitorSession", None)
+                state["connectionLog"][-1]["session"] = "ended"
+            if command == "recordHealth" and not state[command]:
+                state["connectionAlerts"] = False
             if command in ("quiet", "digest") and not state[command]:
                 state.pop("quietDigest", None)
             if command == "probe" and not state[command]:
@@ -1361,6 +1541,7 @@ def run_command(args):
                         members.remove(key)
                         if not members:
                             del state["groups"][name]
+                state.get("servicePauses", {}).pop(key, None)
                 del state["custom"][key]
         elif command == "alert-components":
             key = args[1]
@@ -1378,6 +1559,7 @@ def run_command(args):
             choices = set(state.get("alerts", []))
             if args[1] in choices:
                 choices.remove(args[1])
+                state.get("servicePauses", {}).pop(args[1], None)
                 state.get("quietDigest", {}).get("services", {}).pop(args[1], None)
             else:
                 choices.add(args[1])

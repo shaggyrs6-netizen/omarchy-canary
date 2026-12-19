@@ -30,7 +30,70 @@ Panel {
     property string candidate: ""
     property string candidateName: ""
     property string feedback: ""
+    property string pauseId: ""
+    property bool deviceMode: false
+    property string removeTarget: ""
+    readonly property var failedTargets: (dataModel.targets || []).filter(target =>
+        target.healthy === false && target.misses >= 2 && nowSeconds - target.checked <= 900)
+    property int healthDays: 7
+    readonly property var summary: dataModel.health?.[String(healthDays)] || ({})
+    property string sessionId: String(Date.now()) + "-" + Math.random()
+    readonly property bool watching: !!dataModel.recordHealth && (opened || !!dataModel.background)
+    readonly property string observation: watching ? connectivity + "/" + (dataModel.attempt || 0) : ""
+    property bool firstTargetPoll: false
+    property bool observationPending: false
+    onObservationChanged: {
+        if (observation) Qt.callLater(root.observeConnection)
+        else sessionId = String(Date.now()) + "-" + Math.random()
+    }
+    readonly property var suggestions: {
+        const saved = dataModel.groups || {}
+        const presets = [
+            {name: "Development", ids: ["github", "cloudflare", "openai", "claude", "router", "grok", "gcp", "azure", "aws"]},
+            {name: "Gaming", categories: ["Gaming"], ids: ["discord", "twitch"]},
+            {name: "Home", categories: ["Power & utilities", "Internet & mobile"]},
+            {name: "Money", categories: ["Banking", "Payments"]},
+            {name: "Work", ids: ["workspace", "slack", "zoom", "m365", "outlook", "teams"]}
+        ]
+        return presets.filter(p => !saved[p.name]).map(p => ({
+            name: p.name,
+            members: dataModel.rows.filter(r => (r.alert || r.favourite)
+                && (p.ids?.includes(r.id) || p.categories?.includes(r.category))).map(r => r.id)
+        })).filter(p => p.members.length >= 2)
+    }
+
+    function duration(seconds) {
+        const minutes = Math.floor((seconds || 0) / 60)
+        if (!minutes) return Math.floor(seconds || 0) + " sec"
+        return minutes < 60 ? minutes + " min" : Math.floor(minutes / 60) + " hr " + minutes % 60 + " min"
+    }
+
+    function startTarget(kind) {
+        deviceMode = kind === "device"
+        targetName.clear()
+        targetAddress.clear()
+        page = "new-target"
+        targetName.forceActiveFocus()
+    }
+
+    function observeConnection() {
+        if (!watching) return
+        observationPending = healthWorker.running
+        if (observationPending) return
+        healthWorker.command = ["python3", helper, "observe", connectivity, sessionId]
+        healthWorker.running = true
+    }
+
+    function checkTargets(operation, key) {
+        if (targetWorker.running) return
+        const command = ["python3", helper, operation, connectivity, sessionId]
+        if (key) command.push(key)
+        targetWorker.command = command
+        targetWorker.running = true
+    }
+
     onPageChanged: {
+        removeTarget = ""
         feedback = ""
         if (page !== "transfer") importPreview = null
         if (page !== "custom") candidate = ""
@@ -339,6 +402,17 @@ Panel {
         const checked = model.connectionChecked ?? model.attempt
         const recentProbe = model.probe && checked && now - checked <= 900
         const failedBatch = failedFeedBatchAt(model)
+        if (failedBatch && model.connectionChecked === failedBatch && recentProbe
+            && model.connection === "unverified" && model.failedBatchSize > 1
+            && network === "full" && (!recheck || recheck === "unknown" || recheck === "full")) {
+            const reason = ({dns: "Possible DNS problem", route: "Possible routing problem",
+                             tls: "Secure connections failed"})[model.connectionReason]
+            if (reason && recheck === "full")
+                return {headline: "Network connected · " + reason.toLowerCase(),
+                        detail: model.failedBatchSize + " feeds and both connection checks failed."}
+            if (reason) return {headline: reason, detail: model.failedBatchSize
+                + " feeds and both connection checks failed. Service status is unverified."}
+        }
         if (network === "full" && failedBatch && now - failedBatch <= 900) {
             if (recheck === "checking") return {headline: service, detail: "Checking internet access"}
             if (!recheck || recheck === "unknown")
@@ -442,7 +516,8 @@ Panel {
         return value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
     }
     function goBack() {
-        if (page === "history" || page === "qr") page = detailReturn
+        if (page === "history" || page === "qr" || page === "pause-feed") page = detailReturn
+        else if (page === "new-target") page = "monitors"
         else if (page === "transfer") page = "settings"
         else if (page === "edit-group") page = "groups"
         else if (pickingComponents) {
@@ -473,7 +548,7 @@ Panel {
         run(["components", row.id])
     }
     function run(args) {
-        const checking = ["refresh", "open", "visit", "poll", "reconnect"].includes(args[0])
+        const checking = ["refresh", "open", "visit", "poll", "reconnect", "refresh-one"].includes(args[0])
         const process = checking ? refreshWorker : worker
         if (process.running) {
             if (args[0] === "open") openPending = true
@@ -592,6 +667,8 @@ Panel {
         stderr: StdioCollector { id: diagnostics; waitForEnd: true }
         onExited: function(code) {
             const operation = process.command[2]
+            if (process === healthWorker && root.observationPending)
+                Qt.callLater(root.observeConnection)
             if (process === refreshWorker && root.openPending) {
                 root.openPending = false
                 if (root.opened) Qt.callLater(() => root.run(["open"]))
@@ -616,6 +693,10 @@ Panel {
                 }
                 if (result.inputError) {
                     root.errorMessage = result.inputError
+                    return
+                }
+                if (result.copied || result.reportPath) {
+                    root.feedback = result.copied ? "Incident details copied." : "Saved " + result.reportPath
                     return
                 }
                 if (operation === "qr") {
@@ -653,6 +734,19 @@ Panel {
                 root.nowSeconds = Date.now() / 1000
                 if ((result.revision || 0) >= (root.dataModel.revision || 0))
                     root.dataModel = result
+                if (operation === "poll" && !root.firstTargetPoll) {
+                    root.firstTargetPoll = true
+                    if (result.background && result.targets?.length) root.checkTargets("monitor-poll")
+                }
+                if (operation === "add-target") {
+                    if (root.page === "new-target") root.page = "monitors"
+                    root.checkTargets("check-target", result.addedTarget)
+                }
+                if (operation === "snooze-service" && root.page === "pause-feed") root.goBack()
+                if (operation === "refresh-one") {
+                    const row = result.rows.find(r => r.id === process.command[3])
+                    root.feedback = row?.checkSucceeded ? "Checked " + row.name : "Service check failed."
+                }
                 if (operation === "country" && root.pickingCountry) {
                     if (!(root.dataModel.categories || []).includes(root.serviceCategory))
                         root.serviceCategory = ""
@@ -687,6 +781,20 @@ Panel {
     }
     CanaryWorker { id: worker }
     CanaryWorker { id: refreshWorker }
+    CanaryWorker { id: healthWorker }
+    CanaryWorker { id: targetWorker }
+    Timer {
+        interval: 300000
+        repeat: true
+        running: root.watching
+        onTriggered: root.observeConnection()
+    }
+    Timer {
+        interval: 300000
+        repeat: true
+        running: !!root.dataModel.background && !!root.dataModel.targets?.length
+        onTriggered: root.checkTargets("monitor-poll")
+    }
     Process {
         id: connectivityCheck
         command: ["busctl", "--system", "--timeout=8s", "--allow-interactive-authorization=no",
@@ -1074,6 +1182,183 @@ Panel {
                         spacing: Style.space(8)
                         ColumnLayout {
                             Layout.fillWidth: true
+                            visible: root.page === "pause-feed"
+                            Copy { Layout.fillWidth: true; font.bold: true; text: "Pause alerts · " + root.detailService }
+                            Copy { Layout.fillWidth: true; text: "Service checks continue. Other subscriptions keep their own alert settings." }
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: Style.space(6)
+                                Repeater {
+                                    model: [15, 60, 240]
+                                    delegate: Action {
+                                        required property int modelData
+                                        text: modelData === 15 ? "15 minutes" : modelData === 60 ? "1 hour" : "4 hours"
+                                        enabled: !worker.running
+                                        onClicked: root.run(["snooze-service", root.pauseId, String(modelData)])
+                                    }
+                                }
+                                Action {
+                                    text: "Resume now"
+                                    enabled: !worker.running
+                                    onClicked: root.run(["snooze-service", root.pauseId, "0"])
+                                }
+                            }
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            visible: root.page === "health"
+                            Copy { text: "Internet health"; font.bold: true; font.pixelSize: Style.font.subtitle }
+                            SettingSwitch {
+                                preference: "recordHealth"
+                                label: "Record connection history"
+                                description: "Keep up to 30 days on this PC. Gaps and sleep are excluded."
+                            }
+                            SettingSwitch {
+                                preference: "connectionAlerts"
+                                visible: !!root.dataModel.recordHealth
+                                label: "Connection and recovery alerts"
+                                description: "Notify me when connectivity drops or returns. Quiet hours and pauses apply."
+                            }
+                            Copy {
+                                Layout.fillWidth: true
+                                visible: !root.dataModel.background
+                                text: "Enable Background checks in Settings for monitoring while the panel is closed."
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Repeater {
+                                    model: [7, 30]
+                                    delegate: Action {
+                                        required property int modelData
+                                        checked: root.healthDays === modelData
+                                        text: (checked ? "✓ " : "") + modelData + " days"
+                                        onClicked: root.healthDays = modelData
+                                    }
+                                }
+                                Item { Layout.fillWidth: true }
+                                Action {
+                                    text: "Export CSV"
+                                    enabled: !worker.running && root.summary.observed > 0
+                                    onClicked: root.run(["health-export", String(root.healthDays), reportFolder.text])
+                                }
+                            }
+                            Field {
+                                id: reportFolder
+                                text: "~/Downloads"
+                                Accessible.name: "CSV export folder"
+                            }
+                            Copy {
+                                Layout.fillWidth: true
+                                font.bold: true
+                                text: root.summary.observed > 0 ? root.summary.count + (root.summary.count === 1 ? " interruption · " : " interruptions · ")
+                                    + root.duration(root.summary.interrupted) + " affected"
+                                    : "Waiting for connection observations"
+                            }
+                            Copy {
+                                Layout.fillWidth: true
+                                visible: root.summary.observed > 0
+                                text: "Observed " + root.duration(root.summary.observed) + " · Longest interruption "
+                                    + root.duration(root.summary.longest)
+                            }
+                            Copy {
+                                Layout.fillWidth: true
+                                font.pixelSize: Style.font.caption
+                                text: "Estimated from this PC. Limited access and sign-in pages count as interruptions. Unknown periods are excluded."
+                            }
+                            Repeater {
+                                model: root.page === "health" ? (root.summary.rows || []).slice(0, 30) : []
+                                delegate: ColumnLayout {
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Copy { text: modelData.reason + " · " + root.duration(modelData.duration); font.bold: true }
+                                    Copy { Layout.fillWidth: true; text: root.maintenanceTime(modelData.start, modelData.end) }
+                                }
+                            }
+                            Copy { visible: (root.summary.rows || []).length > 30; text: "Export the CSV for all observations." }
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            visible: root.page === "monitors"
+                            Copy { text: "Personal monitors"; font.bold: true; font.pixelSize: Style.font.subtitle }
+                            Copy {
+                                Layout.fillWidth: true
+                                text: root.dataModel.background
+                                    ? "Checked every five minutes on this PC. Alerts require two failed checks after a successful baseline."
+                                    : "Use Check now, or enable Background checks in Settings for automatic checks."
+                            }
+                            RowLayout {
+                                Action { text: "Add a website"; onClicked: root.startTarget("website") }
+                                Action { text: "Add a device"; onClicked: root.startTarget("device") }
+                                Action {
+                                    text: targetWorker.running ? "Checking…" : "Check now"
+                                    enabled: !targetWorker.running && !!root.dataModel.targets?.length
+                                    onClicked: root.checkTargets("check-targets")
+                                }
+                            }
+                            Repeater {
+                                model: root.page === "monitors" ? root.dataModel.targets || [] : []
+                                delegate: ColumnLayout {
+                                    id: targetCard
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    Layout.topMargin: Style.space(8)
+                                    Copy { Layout.fillWidth: true; font.bold: true; text: targetCard.modelData.name }
+                                    Copy { Layout.fillWidth: true; text: targetCard.modelData.address; wrapMode: Text.WrapAnywhere }
+                                    Copy {
+                                        Layout.fillWidth: true
+                                        text: (targetCard.modelData.result || "Awaiting first check")
+                                            + (targetCard.modelData.checked ? " · " + root.relativeTime(targetCard.modelData.checked, root.nowSeconds) : "")
+                                    }
+                                    RowLayout {
+                                        Action {
+                                            text: "Check"
+                                            enabled: !targetWorker.running
+                                            onClicked: root.checkTargets("check-target", targetCard.modelData.id)
+                                        }
+                                        Action {
+                                            text: targetCard.modelData.alert ? "Disable alerts" : "Enable alerts"
+                                            enabled: !worker.running
+                                            onClicked: root.run(["target-alert", targetCard.modelData.id, String(!targetCard.modelData.alert)])
+                                        }
+                                        Action {
+                                            text: root.removeTarget === targetCard.modelData.id ? "Confirm remove" : "Remove"
+                                            enabled: !worker.running
+                                            onClicked: {
+                                                if (root.removeTarget === targetCard.modelData.id)
+                                                    root.run(["remove-target", root.removeTarget])
+                                                else root.removeTarget = targetCard.modelData.id
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            visible: root.page === "new-target"
+                            Copy { font.bold: true; text: root.deviceMode ? "Monitor a local device" : "Monitor a website" }
+                            Copy {
+                                Layout.fillWidth: true
+                                text: root.deviceMode
+                                    ? "Enter a private IPv4 address. Devices can block ping. This address is checked on any network you join."
+                                    : "Enter a public HTTPS page. Canary checks the response without following redirects. Use the final address without a query or fragment."
+                            }
+                            Field { id: targetName; maximumLength: 60; placeholderText: "Name"; Accessible.name: "Monitor name" }
+                            Field {
+                                id: targetAddress
+                                maximumLength: 2048
+                                placeholderText: root.deviceMode ? "192.168.1.20" : "https://example.org/"
+                                Accessible.name: root.deviceMode ? "Private IPv4 address" : "Public website address"
+                            }
+                            Copy { Layout.fillWidth: true; text: "Saved on this PC only. Alerts start disabled." }
+                            Action {
+                                text: "Save and check"
+                                enabled: !worker.running && !targetWorker.running && !!targetName.text.trim() && !!targetAddress.text.trim()
+                                onClicked: root.run(["add-target", root.deviceMode ? "device" : "website", targetName.text, targetAddress.text])
+                            }
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
                             visible: root.page === "transfer"
                             Copy { text: "Portable settings"; font.bold: true }
                             Copy {
@@ -1138,6 +1423,23 @@ Panel {
                                 text: "Group services by activity, such as Trading or Home. Alerts follow your subscriptions. Manual links stay available here."
                             }
                             Action { text: "New group"; onClicked: root.editGroup("") }
+                            Flow {
+                                Layout.fillWidth: true
+                                spacing: Style.space(5)
+                                Repeater {
+                                    model: root.page === "groups" ? root.suggestions : []
+                                    delegate: Action {
+                                        required property var modelData
+                                        text: "Try " + modelData.name + " (" + modelData.members.length + ")"
+                                        onClicked: {
+                                            const preset = modelData
+                                            root.editGroup("")
+                                            groupName.text = preset.name
+                                            root.groupMembers = preset.members.slice()
+                                        }
+                                    }
+                                }
+                            }
                             Repeater {
                                 model: root.page === "groups" ? Object.keys(root.dataModel.groups || {}) : []
                                 delegate: ColumnLayout {
@@ -1327,6 +1629,10 @@ Panel {
                         ColumnLayout {
                             Layout.fillWidth: true
                             visible: root.settings
+                            RowLayout {
+                                Action { text: "Internet health"; onClicked: root.page = "health" }
+                                Action { text: "Personal monitors"; onClicked: root.page = "monitors" }
+                            }
                             Copy { text: "Checking"; font.bold: true }
                             SettingSwitch {
                                 preference: "background"
@@ -1560,6 +1866,10 @@ Panel {
                         ColumnLayout {
                             Layout.fillWidth: true
                             visible: root.addingCustom
+                            RowLayout {
+                                Action { text: "Monitor website"; onClicked: root.startTarget("website") }
+                                Action { text: "Monitor device"; onClicked: root.startTarget("device") }
+                            }
                             Copy { text: "Add my own service"; font.bold: true }
                             Copy {
                                 Layout.fillWidth: true
@@ -1687,6 +1997,11 @@ Panel {
                             }
                         }
 
+                        Action {
+                            visible: root.page === "favourites" && root.failedTargets.length > 0
+                            text: "Personal checks failing · " + root.failedTargets.length + " · View monitors"
+                            onClicked: root.page = "monitors"
+                        }
                         Copy {
                             visible: root.page === "favourites" && root.affectedServices.length > 0
                             text: "Affected now (" + root.affectedServices.length + ")"
@@ -1837,6 +2152,12 @@ Panel {
                                             text: "Alerts off for this service"
                                             font.pixelSize: Style.font.caption
                                         }
+                                        Copy {
+                                            Layout.fillWidth: true
+                                            visible: card.modelData.pausedUntil > root.nowSeconds
+                                            text: visible ? "Alerts paused until " + root.shortTime(card.modelData.pausedUntil) : ""
+                                            font.pixelSize: Style.font.caption
+                                        }
                                         Repeater {
                                             model: card.incidents
                                             delegate: ColumnLayout {
@@ -1908,6 +2229,30 @@ Panel {
                                                 radius: Style.space(5)
                                                 color: Commons.Color.popups.background
                                                 border.color: Qt.alpha(root.ink, .35)
+                                            }
+                                            Controls.MenuItem {
+                                                visible: card.modelData.kind === "feed"
+                                                height: visible ? implicitHeight : 0
+                                                enabled: !refreshWorker.running
+                                                text: "Refresh this service"
+                                                onTriggered: root.run(["refresh-one", card.modelData.id])
+                                            }
+                                            Controls.MenuItem {
+                                                visible: !!card.modelData.alert
+                                                height: visible ? implicitHeight : 0
+                                                text: card.modelData.pausedUntil > root.nowSeconds ? "Change pause or resume" : "Pause this service"
+                                                onTriggered: {
+                                                    root.detailReturn = root.page
+                                                    root.pauseId = card.modelData.id
+                                                    root.detailService = card.modelData.name
+                                                    root.page = "pause-feed"
+                                                }
+                                            }
+                                            Controls.MenuItem {
+                                                visible: card.incidents.length > 0
+                                                height: visible ? implicitHeight : 0
+                                                text: "Copy incident details"
+                                                onTriggered: root.run(["copy-incident", card.modelData.id])
                                             }
                                             Controls.MenuItem {
                                                 visible: card.modelData.kind === "feed" && !card.modelData.noticeOnly
@@ -1989,6 +2334,8 @@ Panel {
                         text: "Awaiting first check"
                         font.pixelSize: Style.font.caption
                     }
+                    Action { text: "Health"; onClicked: root.page = "health" }
+                    Action { text: "Monitors"; onClicked: root.page = "monitors" }
                     Action { text: "Groups"; onClicked: root.page = "groups" }
                     Action {
                         text: "Bird status key"
